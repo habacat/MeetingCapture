@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <!-- Primary app tile diagonal gradient -->
+    <linearGradient id="bgGrad" x1="24" y1="20" x2="232" y2="236" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="52%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+
+    <!-- Subtle top-left ambient sheen -->
+    <radialGradient id="topGlow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse"
+                    gradientTransform="translate(76 54) rotate(42) scale(176 140)">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Slide card surface -->
+    <linearGradient id="slideGrad" x1="50" y1="62" x2="202" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EFF6FF"/>
+    </linearGradient>
+
+    <!-- Slide header accent -->
+    <linearGradient id="titleGrad" x1="66" y1="80" x2="152" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+
+    <!-- Emerald capture badge gradient -->
+    <linearGradient id="badgeGrad" x1="168" y1="162" x2="214" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="55%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer rounded-square app icon tile -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bgGrad)"/>
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#topGlow)"/>
+  <rect x="18" y="18" width="220" height="220" rx="50" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="3"/>
+
+  <!-- Viewfinder / auto-crop brackets framing the slide -->
+  <g stroke="#DBEAFE" stroke-opacity="0.92" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Top-left corner -->
+    <path d="M40 76 V56 C40 49 45 44 52 44 H74"/>
+    <!-- Top-right corner -->
+    <path d="M182 44 H204 C211 44 216 49 216 56 V76"/>
+    <!-- Bottom-left corner -->
+    <path d="M40 166 V184 C40 191 45 196 52 196 H74"/>
+  </g>
+
+  <!-- Subtle stacked-slides depth layer behind main slide -->
+  <rect x="64" y="176" width="128" height="14" rx="7" fill="#0F172A" fill-opacity="0.22"/>
+  <rect x="60" y="169" width="136" height="16" rx="8" fill="#BFDBFE" fill-opacity="0.45"/>
+
+  <!-- Main PPT slide drop shadow -->
+  <rect x="52" y="68" width="154" height="110" rx="15" fill="#0F172A" fill-opacity="0.24"/>
+
+  <!-- Main PPT slide card -->
+  <rect x="48" y="60" width="160" height="114" rx="15" fill="url(#slideGrad)" stroke="#DBEAFE" stroke-width="2"/>
+
+  <!-- Slide header bar & slide-index pill -->
+  <rect x="64" y="76" width="88" height="16" rx="8" fill="url(#titleGrad)"/>
+  <rect x="162" y="76" width="30" height="16" rx="8" fill="#DBEAFE"/>
+
+  <!-- Slide bullet points & text lines (left column) -->
+  <circle cx="69" cy="112" r="4.5" fill="#2563EB"/>
+  <rect x="80" y="107.5" width="54" height="9" rx="4.5" fill="#475569"/>
+
+  <circle cx="69" cy="132" r="4.5" fill="#3B82F6"/>
+  <rect x="80" y="127.5" width="44" height="9" rx="4.5" fill="#64748B"/>
+
+  <circle cx="69" cy="152" r="4.5" fill="#0EA5E9"/>
+  <rect x="80" y="147.5" width="34" height="9" rx="4.5" fill="#94A3B8"/>
+
+  <!-- Mini chart bars (right column of slide) -->
+  <rect x="148" y="134" width="12" height="24" rx="4" fill="#93C5FD"/>
+  <rect x="164" y="120" width="12" height="38" rx="4" fill="#3B82F6"/>
+  <rect x="180" y="106" width="12" height="52" rx="4" fill="#0EA5E9"/>
+
+  <!-- Bottom-right smart capture lens badge -->
+  <circle cx="188" cy="189" r="37" fill="#0F172A" fill-opacity="0.26"/>
+  <circle cx="188" cy="184" r="37" fill="#FFFFFF"/>
+  <circle cx="188" cy="184" r="29" fill="url(#badgeGrad)"/>
+  <!-- Camera / shutter aperture ring + center capture dot -->
+  <circle cx="188" cy="184" r="14" stroke="#FFFFFF" stroke-width="5.2"/>
+  <circle cx="188" cy="184" r="5.2" fill="#FFFFFF"/>
+</svg>

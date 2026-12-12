@@ -1,0 +1,21 @@
+# Build output and local QA reports
+/target/
+/dist/
+/docs/archive/TEST_REPORT_BEFORE_AUDIO.md
+
+# Local settings, logs and meeting data
+/config.toml
+/logs/
+/sessions/
+*.wav
+*.log
+*.log.*
+.env
+.env.*
+!.env.example
+
+# Local credentials and signing material
+*.key
+*.pem
+*.pfx
+*.p12
