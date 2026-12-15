@@ -446,14 +446,7 @@ fn recent_slides(
                         continue;
                     }
                     ui.painter().rect_filled(r, 5, pal.mat);
-                    if let Some(tex) = st.thumb_textures.get_or_load_for_session(
-                        ui.ctx(),
-                        sid,
-                        slide.slide_id,
-                        &dir.join("thumbnails").join(&slide.thumbnail_filename),
-                        &dir.join("slides").join(&slide.filename),
-                        &mut st.thumb_byte_cache,
-                    ) {
+                    if let Some(tex) = st.thumb_textures.get_or_request(ui.ctx(), sid, dir, slide) {
                         let size = fit_size_in_box(tex.size_vec2(), r.size());
                         egui::Image::new((tex.id(), size))
                             .corner_radius(5)
@@ -493,9 +486,7 @@ fn recent_slides(
         });
     if let Some(id) = clicked {
         let sid = sid.clone();
-        if st.load_session_slides(&sid) && st.displayed_slides.iter().any(|x| x.slide_id == id) {
-            st.open_lightbox_for_slide(id);
-        }
+        st.request_session(&sid, false, Some(id));
     }
 }
 

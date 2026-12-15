@@ -1,4 +1,55 @@
 use super::*;
+use crate::ui::win32_util::ClipboardResult;
+
+impl SharedState {
+    /// Resolve after earlier analysis and writer commands. Pin the result
+    /// before the Save dialog can re-enter the message loop.
+    pub(super) fn poll_tray_export(&mut self) -> Option<DeferredPdfExport> {
+        if self.modal_dialog_open || self.quit_requested {
+            return None;
+        }
+        if matches!(self.tray_export, TrayExport::Requested) {
+            self.tray_export = self
+                .orchestrator
+                .latest_exportable()
+                .map_or(TrayExport::Idle, TrayExport::Waiting);
+        }
+        let TrayExport::Waiting(reply) = &self.tray_export else {
+            return None;
+        };
+        let result = match reply.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                self.egui_ctx
+                    .request_repaint_after(Duration::from_millis(50));
+                return None;
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Err(
+                MeetingCaptureError::Session("Meeting lookup stopped".into()),
+            ),
+        };
+        self.tray_export = TrayExport::Idle;
+        match result {
+            Ok(Some(id)) => Some(DeferredPdfExport {
+                session_ids: vec![id],
+                slide_ids: None,
+                layout: if self.a4_fit {
+                    PdfLayoutMode::A4Fit
+                } else {
+                    PdfLayoutMode::OriginalAspect
+                },
+            }),
+            Ok(None) => {
+                self.push_toast(tr(self.lang()).tray_no_session_to_export, false);
+                None
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), true);
+                None
+            }
+        }
+    }
+}
 
 impl MeetingCaptureWorkbenchApp {
     pub(super) fn render_feedback(
@@ -9,8 +60,8 @@ impl MeetingCaptureWorkbenchApp {
         actions: &mut PendingActions,
     ) {
         {
-            let prompt_snap = self.state.borrow().export_done_prompt.clone();
-            if let Some(prompt) = prompt_snap {
+            let feedback = self.state.borrow().export_feedback.front().cloned();
+            if let Some(feedback) = feedback {
                 let mut close_prompt = false;
                 let modal = egui::Modal::new(egui::Id::new("mc_export_done_modal"))
                     .frame(
@@ -22,6 +73,21 @@ impl MeetingCaptureWorkbenchApp {
                     )
                     .show(ctx, |ui| {
                         ui.set_width(440.0);
+                        let prompt = match feedback {
+                            Ok(prompt) => prompt,
+                            Err(message) => {
+                                let (title, close) = match lang {
+                                    Language::ZhCn => ("导出失败", "关闭"),
+                                    Language::EnUs => ("Export failed", "Close"),
+                                };
+                                ui.label(bold(title, 16., pal.danger));
+                                ui.add_space(8.);
+                                ui.add(egui::Label::new(regular(message, 13., pal.ink)).wrap());
+                                ui.add_space(16.);
+                                close_prompt = ghost_button(ui, pal, close).clicked();
+                                return;
+                            }
+                        };
 
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -109,7 +175,8 @@ impl MeetingCaptureWorkbenchApp {
                     });
 
                 if close_prompt || modal.should_close() {
-                    self.state.borrow_mut().export_done_prompt = None;
+                    self.state.borrow_mut().export_feedback.pop_front();
+                    ctx.request_repaint();
                 }
             }
         }
@@ -144,8 +211,8 @@ impl MeetingCaptureWorkbenchApp {
         }
     }
 
-    fn native_owner(&self) -> (Language, windows::Win32::Foundation::HWND) {
-        let st = self.state.borrow();
+    fn native_owner(state: &RefCell<SharedState>) -> (Language, windows::Win32::Foundation::HWND) {
+        let st = state.borrow();
         let owner = find_current_process_main_window_hwnd()
             .or_else(|| st.bridge.as_ref().map(Win32PlatformBridge::raw_hwnd))
             .unwrap_or_default();
@@ -162,42 +229,16 @@ impl MeetingCaptureWorkbenchApp {
             return None;
         }
         self.state.borrow_mut().modal_dialog_open = true;
-        let (lang, owner) = self.native_owner();
+        let (lang, owner) = Self::native_owner(&self.state);
         let result = choose(lang, owner);
         let mut st = self.state.borrow_mut();
         st.modal_dialog_open = false;
         if st.quit_requested { None } else { result }
     }
 
-    pub(super) fn run_actions(&self, mut actions: PendingActions) {
-        // The native dialog can re-enter the Win32 message loop.
-        let tray_export_requested = {
-            let mut st = self.state.borrow_mut();
-            if st.pending_tray_export_pdf && !st.modal_dialog_open {
-                st.pending_tray_export_pdf = false;
-                true
-            } else {
-                false
-            }
-        };
-        if tray_export_requested && actions.export_pdf.is_none() {
-            let mut st = self.state.borrow_mut();
-            let lang = st.lang();
-            let a4_fit = st.a4_fit;
-            let sessions = &st.sessions;
-            if let Some(session) = sessions.iter().find(|sess| sess.slide_count > 0) {
-                actions.export_pdf = Some(DeferredPdfExport {
-                    session_ids: vec![session.session_id.clone()],
-                    slide_ids: None,
-                    layout: if a4_fit {
-                        PdfLayoutMode::A4Fit
-                    } else {
-                        PdfLayoutMode::OriginalAspect
-                    },
-                });
-            } else {
-                st.push_toast(tr(lang).tray_no_session_to_export, false);
-            }
+    pub(super) fn run_actions(&mut self, mut actions: PendingActions) {
+        if actions.export_pdf.is_none() && actions.export_images.is_none() {
+            actions.export_pdf = self.state.borrow_mut().poll_tray_export();
         }
 
         if let Some(req) = actions.export_pdf {
@@ -248,21 +289,33 @@ impl MeetingCaptureWorkbenchApp {
         }
 
         if let Some(path) = actions.copy_path {
-            let (lang, owner_hwnd) = self.native_owner();
-            match decode_png_to_rgba(&path) {
-                Ok(frame) => {
-                    if let Err(err) = copy_frame_to_clipboard_cf_dib(owner_hwnd, &frame) {
-                        self.state.borrow_mut().push_toast(err.to_string(), true);
-                    } else {
-                        self.state
-                            .borrow_mut()
-                            .push_toast(tr(lang).gallery_copied_toast, false);
+            self.clipboard.start(path);
+        }
+        let result = self.clipboard.poll(|dib, seq| {
+            let (_, owner) = Self::native_owner(&self.state);
+            dib.try_publish(owner, seq)
+        });
+        match result {
+            Ok(None) => {}
+            Ok(Some(ClipboardResult::Busy)) => self
+                .state
+                .borrow()
+                .egui_ctx
+                .request_repaint_after(Duration::from_millis(15)),
+            Ok(Some(outcome)) => {
+                let mut st = self.state.borrow_mut();
+                let message = match (outcome, st.lang()) {
+                    (ClipboardResult::Changed, Language::ZhCn) => {
+                        "剪贴板已有新的内容，已取消这次复制。"
                     }
-                }
-                Err(err) => {
-                    self.state.borrow_mut().push_toast(err.to_string(), true);
-                }
+                    (ClipboardResult::Changed, Language::EnUs) => {
+                        "Copy canceled because the clipboard changed."
+                    }
+                    (_, lang) => tr(lang).gallery_copied_toast,
+                };
+                st.push_toast(message, false);
             }
+            Err(err) => self.state.borrow_mut().push_toast(err.to_string(), true),
         }
     }
 }

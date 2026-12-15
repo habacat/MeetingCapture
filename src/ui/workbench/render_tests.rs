@@ -174,7 +174,7 @@ fn render_review() {
             &crate::RawImageFrame {
                 width: 480,
                 height: 270,
-                format: PixelFormat::Rgba8,
+                format: crate::PixelFormat::Rgba8,
                 data: img.into_raw(),
             },
         )
@@ -191,6 +191,7 @@ fn render_review() {
     {
         let mut st = app.state.borrow_mut();
         st.reload_sessions(mgr.list_sessions().unwrap());
+        wait_for_session(&mut st);
         st.selected_slide_ids.insert(2);
     }
     save(&mut app, "gallery", 1060, 700);
@@ -199,6 +200,7 @@ fn render_review() {
         st.player.as_mut().unwrap().seek(315_000).unwrap();
         st.force_reload_gallery = true;
         st.reload_sessions(mgr.list_sessions().unwrap());
+        wait_for_session(&mut st);
         assert_eq!(st.player.as_ref().unwrap().position(), 315_000);
         st.cued_slide = None;
     }
@@ -224,17 +226,19 @@ fn render_review() {
         st.status = CaptureStatus::Capturing;
         st.bound_target = Some(sample_window());
         st.active_session_slide_count = 12;
-        st.recording_mode = AudioMode::SystemAndMic;
+        st.orchestrator
+            .simulate_recording_status(AudioMode::SystemAndMic);
         st.recent_slides = st.displayed_slides.clone();
         st.recent_session_id = Some(sess.session_id().to_owned());
         st.recent_session_dir = Some(sess.session_dir);
     }
     save(&mut app, "live", 840, 560);
+    assert_eq!(app.state.borrow().recording_mode, AudioMode::SystemAndMic);
     {
         let mut st = app.state.borrow_mut();
         st.config.language = Language::ZhCn;
         st.config.theme = UiTheme::Light;
-        st.recording_mode = AudioMode::Off;
+        st.orchestrator.simulate_recording_status(AudioMode::Off);
     }
     save(&mut app, "background", 840, 560);
     {
@@ -254,7 +258,7 @@ fn render_review() {
         st.config.theme = UiTheme::Light;
         st.active_tab = WorkbenchTab::Gallery;
         st.status = CaptureStatus::Idle;
-        st.recording_mode = AudioMode::Off;
+        st.orchestrator.simulate_recording_status(AudioMode::Off);
         st.displayed_slides.clear();
         st.preview_slide_id = None;
         st.sessions[0].slide_count = 0;

@@ -511,143 +511,227 @@ pub fn frame_to_dib_hbitmap(frame: &RawImageFrame) -> Option<OwnedGdiObject> {
     Some(OwnedGdiObject(hbmp.into()))
 }
 
-/// Copies a `RawImageFrame` onto the Windows clipboard as `CF_DIB`.
+/// Owns an unlocked, movable global allocation until the OS takes ownership.
+/// Discarding a superseded background decode also releases its allocation.
+#[cfg(windows)]
+pub(super) struct ClipboardDib(HGLOBAL);
+
+// SAFETY: GlobalAlloc memory is owned by the process. The constructor unlocks
+// it before returning, and ownership moves exclusively to the receiving thread.
+#[cfg(windows)]
+unsafe impl Send for ClipboardDib {}
+
+#[cfg(windows)]
+impl Drop for ClipboardDib {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: Only the owner of an unpublished block reaches this path.
+            unsafe {
+                let _ = GlobalFree(Some(self.0));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn clipboard_sequence() -> u32 {
+    // SAFETY: This reads the change counter only, without clipboard contents.
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(windows)]
+pub(super) enum ClipboardResult {
+    Copied,
+    Changed,
+    Busy,
+}
+
+#[cfg(windows)]
+impl ClipboardDib {
+    pub(super) fn prepare(frame: &RawImageFrame) -> Result<Self> {
+        if frame.width == 0
+            || frame.height == 0
+            || !frame.is_valid()
+            || frame.data.len() > u32::MAX as usize
+        {
+            return Err(MeetingCaptureError::InvalidArgument(
+                "Cannot copy empty or invalid image to clipboard".into(),
+            ));
+        }
+
+        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let pixel_bytes = (frame.width as usize) * (frame.height as usize) * 4;
+        let total_size = header_size.checked_add(pixel_bytes).ok_or_else(|| {
+            MeetingCaptureError::InvalidArgument("Clipboard image too large".into())
+        })?;
+
+        let header = BITMAPINFOHEADER {
+            biSize: header_size as u32,
+            biWidth: frame.width as i32,
+            biHeight: frame.height as i32, // bottom-up DIB for broad CF_DIB compatibility
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: pixel_bytes as u32,
+            ..Default::default()
+        };
+
+        // SAFETY: `GlobalAlloc(GMEM_MOVEABLE)` + `GlobalLock` allocates movable memory for clipboard ownership.
+        let hglobal: HGLOBAL = unsafe {
+            GlobalAlloc(GMEM_MOVEABLE, total_size).map_err(|e| {
+                MeetingCaptureError::Win32(format!("GlobalAlloc for clipboard DIB failed: {e}"))
+            })?
+        };
+
+        let locked = unsafe { GlobalLock(hglobal) };
+        if locked.is_null() {
+            unsafe {
+                let _ = GlobalFree(Some(hglobal));
+            }
+            return Err(MeetingCaptureError::Win32(
+                "GlobalLock failed for clipboard DIB".into(),
+            ));
+        }
+
+        // SAFETY: `locked` points to `total_size` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                &header as *const BITMAPINFOHEADER as *const u8,
+                locked as *mut u8,
+                header_size,
+            );
+            let dst_pixels =
+                std::slice::from_raw_parts_mut((locked as *mut u8).add(header_size), pixel_bytes);
+            let row_bytes = (frame.width as usize) * 4;
+            let h = frame.height as usize;
+            for y in 0..h {
+                let src_row = &frame.data[y * row_bytes..(y + 1) * row_bytes];
+                let dst_row = &mut dst_pixels[(h - 1 - y) * row_bytes..(h - y) * row_bytes];
+                match frame.format {
+                    PixelFormat::Bgra8 => {
+                        for (s, d) in src_row
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                        {
+                            d[0] = s[0];
+                            d[1] = s[1];
+                            d[2] = s[2];
+                            d[3] = 255;
+                        }
+                    }
+                    PixelFormat::Rgba8 => {
+                        for (s, d) in src_row
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                        {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                            d[3] = 255;
+                        }
+                    }
+                }
+            }
+            let _ = GlobalUnlock(hglobal);
+        }
+
+        Ok(Self(hglobal))
+    }
+
+    /// Called on the owner thread with no application state borrowed. Check
+    /// the sequence under the clipboard lock before replacing any content.
+    pub(super) fn try_publish(&mut self, owner: HWND, sequence: u32) -> Result<ClipboardResult> {
+        if self.0.0.is_null() || owner.0.is_null() {
+            return Err(MeetingCaptureError::Win32(
+                "Missing clipboard owner or image".into(),
+            ));
+        }
+        // SAFETY: The HWND belongs to the workbench. Every successful open is
+        // paired with CloseClipboard. Only successful publication transfers ownership.
+        unsafe {
+            if OpenClipboard(Some(owner)).is_err() {
+                return Ok(ClipboardResult::Busy);
+            }
+            let result = if sequence != clipboard_sequence() {
+                Ok(ClipboardResult::Changed)
+            } else {
+                EmptyClipboard()
+                    .and_then(|()| {
+                        SetClipboardData(
+                            CF_DIB_FORMAT,
+                            Some(windows::Win32::Foundation::HANDLE(self.0.0)),
+                        )
+                    })
+                    .map(|_| {
+                        self.0 = HGLOBAL::default();
+                        ClipboardResult::Copied
+                    })
+                    .map_err(|e| {
+                        MeetingCaptureError::Win32(format!(
+                            "Could not publish clipboard image: {e}"
+                        ))
+                    })
+            };
+            let _ = CloseClipboard();
+            result
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn copy_frame_to_clipboard_cf_dib(hwnd_owner: HWND, frame: &RawImageFrame) -> Result<()> {
-    if frame.width == 0 || frame.height == 0 || !frame.is_valid() {
-        return Err(MeetingCaptureError::InvalidArgument(
-            "Cannot copy empty or invalid image to clipboard".into(),
-        ));
-    }
-
-    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    let pixel_bytes = (frame.width as usize) * (frame.height as usize) * 4;
-    let total_size = header_size
-        .checked_add(pixel_bytes)
-        .ok_or_else(|| MeetingCaptureError::InvalidArgument("Clipboard image too large".into()))?;
-
-    let header = BITMAPINFOHEADER {
-        biSize: header_size as u32,
-        biWidth: frame.width as i32,
-        biHeight: frame.height as i32, // bottom-up DIB for broad CF_DIB compatibility
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: pixel_bytes as u32,
-        ..Default::default()
-    };
-
-    // SAFETY: `GlobalAlloc(GMEM_MOVEABLE)` + `GlobalLock` allocates movable memory for clipboard ownership.
-    let hglobal: HGLOBAL = unsafe {
-        GlobalAlloc(GMEM_MOVEABLE, total_size).map_err(|e| {
-            MeetingCaptureError::Win32(format!("GlobalAlloc for clipboard DIB failed: {e}"))
-        })?
-    };
-
-    let locked = unsafe { GlobalLock(hglobal) };
-    if locked.is_null() {
-        unsafe {
-            let _ = GlobalFree(Some(hglobal));
+    let sequence = clipboard_sequence();
+    let mut dib = ClipboardDib::prepare(frame)?;
+    for attempt in 0..3 {
+        match dib.try_publish(hwnd_owner, sequence)? {
+            ClipboardResult::Copied => return Ok(()),
+            ClipboardResult::Changed => break,
+            ClipboardResult::Busy if attempt < 2 => {
+                std::thread::sleep(std::time::Duration::from_millis(15))
+            }
+            ClipboardResult::Busy => break,
         }
-        return Err(MeetingCaptureError::Win32(
-            "GlobalLock failed for clipboard DIB".into(),
-        ));
     }
+    Err(MeetingCaptureError::Win32(
+        "Clipboard changed or busy".into(),
+    ))
+}
 
-    // SAFETY: `locked` points to `total_size` bytes.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            &header as *const BITMAPINFOHEADER as *const u8,
-            locked as *mut u8,
-            header_size,
+#[cfg(test)]
+#[test]
+fn clipboard_image_is_bottom_up_bgra_without_touching_the_system_clipboard() {
+    for format in [PixelFormat::Rgba8, PixelFormat::Bgra8] {
+        let frame = RawImageFrame {
+            width: 1,
+            height: 2,
+            format,
+            data: vec![10, 20, 30, 0, 40, 50, 60, 90],
+        };
+        let dib = ClipboardDib::prepare(&frame).unwrap();
+        // SAFETY: The allocation is alive and holds the header and two pixels.
+        let bytes = unsafe {
+            let ptr = GlobalLock(dib.0).cast::<u8>();
+            assert!(!ptr.is_null());
+            let bytes = ptr
+                .add(std::mem::size_of::<BITMAPINFOHEADER>())
+                .cast::<[u8; 8]>()
+                .read_unaligned();
+            let _ = GlobalUnlock(dib.0);
+            bytes
+        };
+        assert_eq!(
+            bytes,
+            if format == PixelFormat::Rgba8 {
+                [60, 50, 40, 255, 30, 20, 10, 255]
+            } else {
+                [40, 50, 60, 255, 10, 20, 30, 255]
+            }
         );
-        let dst_pixels =
-            std::slice::from_raw_parts_mut((locked as *mut u8).add(header_size), pixel_bytes);
-        let row_bytes = (frame.width as usize) * 4;
-        let h = frame.height as usize;
-        for y in 0..h {
-            let src_row = &frame.data[y * row_bytes..(y + 1) * row_bytes];
-            let dst_row = &mut dst_pixels[(h - 1 - y) * row_bytes..(h - y) * row_bytes];
-            match frame.format {
-                PixelFormat::Bgra8 => {
-                    for (s, d) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                    {
-                        d[0] = s[0];
-                        d[1] = s[1];
-                        d[2] = s[2];
-                        d[3] = 255;
-                    }
-                }
-                PixelFormat::Rgba8 => {
-                    for (s, d) in src_row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
-                    {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = 255;
-                    }
-                }
-            }
-        }
-        let _ = GlobalUnlock(hglobal);
     }
-
-    let owner_opt = if hwnd_owner.0.is_null() {
-        None
-    } else {
-        Some(hwnd_owner)
-    };
-
-    // SAFETY: Open/Empty/SetClipboardData/Close sequence transfers `hglobal` ownership to OS on success.
-    unsafe {
-        let mut last_err = None;
-        for attempt in 0..3 {
-            match OpenClipboard(owner_opt) {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 2 {
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                    }
-                }
-            }
-        }
-        if let Some(e) = last_err {
-            let _ = GlobalFree(Some(hglobal));
-            return Err(MeetingCaptureError::Win32(format!(
-                "OpenClipboard failed: {e}"
-            )));
-        }
-        if let Err(e) = EmptyClipboard() {
-            let _ = CloseClipboard();
-            let _ = GlobalFree(Some(hglobal));
-            return Err(MeetingCaptureError::Win32(format!(
-                "EmptyClipboard failed: {e}"
-            )));
-        }
-        let handle = windows::Win32::Foundation::HANDLE(hglobal.0);
-        if let Err(e) = SetClipboardData(CF_DIB_FORMAT, Some(handle)) {
-            let _ = CloseClipboard();
-            let _ = GlobalFree(Some(hglobal));
-            return Err(MeetingCaptureError::Win32(format!(
-                "SetClipboardData(CF_DIB) failed: {e}"
-            )));
-        }
-        let _ = CloseClipboard();
-    }
-
-    Ok(())
 }
 
 #[cfg(windows)]

@@ -15,30 +15,34 @@ impl MeetingCaptureWorkbenchApp {
 
         let lang = st.lang();
         let total = st.displayed_slides.len();
-        let cur_idx = st
-            .preview_slide_id
-            .and_then(|pid| st.displayed_slides.iter().position(|x| x.slide_id == pid))
-            .unwrap_or(0);
-        let cur_slide = st.displayed_slides[cur_idx].clone();
-        if st.preview_slide_id != Some(cur_slide.slide_id) {
-            st.preview_slide_id = Some(cur_slide.slide_id);
+        let cur_idx = st.preview_index().unwrap_or(0);
+        let slide = &st.displayed_slides[cur_idx];
+        let current_id = slide.slide_id;
+        let image_meta = format!(
+            "{} × {}    {}",
+            slide.width,
+            slide.height,
+            format_utc_rfc3339_local(&slide.captured_at_utc)
+        );
+        let slide_path = st
+            .selected_session_dir
+            .as_ref()
+            .map(|dir| dir.join("slides").join(&slide.filename));
+        if st.preview_slide_id != Some(current_id) {
+            st.preview_slide_id = Some(current_id);
         }
-        if st.lightbox.last_slide_id != Some(cur_slide.slide_id) {
+        if st.lightbox.last_slide_id != Some(current_id) {
             st.lightbox.reset_view();
             st.lightbox.wheel_flip_accum = 0.0;
             st.lightbox.confirm_delete_slide_id = None;
-            st.lightbox.last_slide_id = Some(cur_slide.slide_id);
+            st.lightbox.last_slide_id = Some(current_id);
             st.lightbox.scroll_filmstrip_to_active = true;
         }
 
         st.ensure_preview_texture();
         let tex_info = st.preview.texture().map(|t| (t.id(), t.size_vec2()));
-        let slide_path = st
-            .selected_session_dir
-            .as_ref()
-            .map(|dir| dir.join("slides").join(&cur_slide.filename));
-        let is_checked = st.selected_slide_ids.contains(&cur_slide.slide_id);
-        let was_confirming_delete = st.lightbox.confirm_delete_slide_id == Some(cur_slide.slide_id);
+        let is_checked = st.selected_slide_ids.contains(&current_id);
+        let was_confirming_delete = st.lightbox.confirm_delete_slide_id == Some(current_id);
 
         // Keyboard shortcuts while lightbox is active.
         let mut nav_target_idx: Option<usize> = None;
@@ -133,7 +137,7 @@ impl MeetingCaptureWorkbenchApp {
                         }
 
                         if st.selected_session_id.is_some() {
-                            if st.lightbox.confirm_delete_slide_id == Some(cur_slide.slide_id) {
+                            if st.lightbox.confirm_delete_slide_id == Some(current_id) {
                                 let cancel_lbl = if lang == Language::ZhCn {
                                     "取消"
                                 } else {
@@ -175,7 +179,7 @@ impl MeetingCaptureWorkbenchApp {
                                     )
                                     .clicked()
                                 {
-                                    st.lightbox.confirm_delete_slide_id = Some(cur_slide.slide_id);
+                                    st.lightbox.confirm_delete_slide_id = Some(current_id);
                                 }
                             }
                         }
@@ -253,7 +257,7 @@ impl MeetingCaptureWorkbenchApp {
                                 ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(regular(
-                                        format!("{} × {}    {}", cur_slide.width, cur_slide.height, format_utc_rfc3339_local(&cur_slide.captured_at_utc)),
+                                        image_meta,
                                         12.0,
                                         pal.secondary,
                                     ))
@@ -709,33 +713,18 @@ impl MeetingCaptureWorkbenchApp {
             });
 
         // Apply deferred lightbox state transitions cleanly after modal rendering.
-        if toggle_checked && !st.selected_slide_ids.remove(&cur_slide.slide_id) {
-            st.selected_slide_ids.insert(cur_slide.slide_id);
+        if toggle_checked && !st.selected_slide_ids.remove(&current_id) {
+            st.selected_slide_ids.insert(current_id);
         }
 
         if delete_confirmed && let Some(sid) = st.selected_session_id.clone() {
-            let next_after_del = if cur_idx + 1 < total {
-                Some(st.displayed_slides[cur_idx + 1].slide_id)
-            } else if cur_idx > 0 {
-                Some(st.displayed_slides[cur_idx - 1].slide_id)
-            } else {
-                None
-            };
+            // Navigation and selection changes belong to the durable writer
+            // acknowledgement. A queue rejection or disk error keeps this view.
             st.lightbox.confirm_delete_slide_id = None;
-            st.selected_slide_ids.remove(&cur_slide.slide_id);
             st.send_cmd(UiCommand::DeleteSlides {
                 session_id: sid,
-                slide_ids: vec![cur_slide.slide_id],
+                slide_ids: vec![current_id],
             });
-            if let Some(next_id) = next_after_del {
-                st.preview_slide_id = Some(next_id);
-
-                st.lightbox.reset_view();
-                st.lightbox.last_slide_id = Some(next_id);
-                st.lightbox.scroll_filmstrip_to_active = true;
-            } else {
-                st.lightbox.close();
-            }
             return;
         }
 
@@ -808,17 +797,8 @@ fn filmstrip(
                         let is_active = idx == cur_idx;
                         let slide_checked = st.selected_slide_ids.contains(&slide.slide_id);
                         let thumb_tex = session_dir.as_ref().and_then(|dir| {
-                            let tp = dir.join("thumbnails").join(&slide.thumbnail_filename);
-                            let sp = dir.join("slides").join(&slide.filename);
                             st.thumb_textures
-                                .get_or_load_for_session(
-                                    ctx,
-                                    &active_session_id,
-                                    slide.slide_id,
-                                    &tp,
-                                    &sp,
-                                    &mut st.thumb_byte_cache,
-                                )
+                                .get_or_request(ctx, &active_session_id, dir, slide)
                                 .map(|t| (t.id(), t.size_vec2()))
                         });
                         let border_c = if is_active || slide_checked {

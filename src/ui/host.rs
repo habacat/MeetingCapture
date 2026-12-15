@@ -508,7 +508,11 @@ fn process_ui_events(state_cell: &RefCell<HostSharedState>) {
             }
             UiEvent::SessionDeleted { session_id: _ }
             | UiEvent::EmptySessionsCleaned { count: _ } => {}
-            UiEvent::SessionsUpdated(summaries) => {
+            UiEvent::SessionsUpdated(summaries)
+            | UiEvent::GalleryReconciled {
+                sessions: summaries,
+                ..
+            } => {
                 let gallery = state_cell.borrow().gallery.clone();
                 if let Some(g) = gallery {
                     g.on_sessions_updated(summaries);

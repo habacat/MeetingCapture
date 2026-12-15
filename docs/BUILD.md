@@ -42,7 +42,16 @@ cargo test --locked --lib background_capture_continues -- --ignored --nocapture
 cargo test --locked --no-fail-fast -- --test-threads=1 --include-ignored --nocapture
 ```
 
-需要比较图像处理性能时，运行 `cargo bench --locked --bench vision_pipeline`。比较前后版本时保持硬件、电源状态和样本一致。
+## 性能复测
+
+```powershell
+cargo bench --locked --bench vision_pipeline -- --warm-up-time 0.5 --measurement-time 1.5 --sample-size 12
+cargo test --locked --release --lib gallery_cold_thumbnails_timing -- --ignored --nocapture
+```
+
+第一条包含 1080p 分析、局部变化比对、256 页历史去重、40 场共 2 万页的首次扫描与重复刷新、两页 PDF 导出。比对用例会先断言修改处命中一个分块，去重用例会检查实际走过相似度判断。`gallery_first_scan_40x500` 每次新建会话管理器，`gallery_refresh_40x500` 复用同一管理器，两者都可能命中系统文件缓存。
+
+第二条只使用合成数据，默认跳过。它在 1440 × 920 的 egui 工作台中展示 6 张缺少缩略图的 1080p 图片。`first` 和 `worst` 分别是首次和最慢的界面更新用时，`ready` 是收到全部六张缩略图纹理的耗时，包含轮询等待。这里没有测显示器呈现延迟。比较前后版本时使用同一份基准代码，交替运行，避开编译和其他重负载。详见[性能复测记录](PERFORMANCE.md)。
 
 ## 打包
 
@@ -54,6 +63,7 @@ cargo test --locked --no-fail-fast -- --test-threads=1 --include-ignored --nocap
 
 - `target\release\meeting_capture.exe` 是 Cargo 生成的原生程序。
 - `dist\meeting_capture.exe` 是通过打包检查后交付的版本。脚本先在同目录验证候选文件，最后才替换旧版。
+- `dist\SHA256SUMS.txt` 记录最终 EXE 的 SHA-256。更新校验文件失败时，脚本会尝试还原上一版程序。发布前用 `Get-FileHash .\dist\meeting_capture.exe` 复核，上传时保留这两个文件的原名。
 - 脚本在编译时用 `--remap-path-prefix` 隐去用户目录和源码目录，再检查未压缩程序是否仍含这些本地路径。压缩包还原后也可能读到编译路径，因此要在压缩前检查。
 - 脚本检查图标、清单、指定的网络 DLL 导入项，并使用临时数据目录隐藏启动，等待工作台初始化完成的日志。压缩时还检查 UPX 完整性和包大小。静态导入检查只覆盖列出的 DLL，不能代替运行时网络审计。
 

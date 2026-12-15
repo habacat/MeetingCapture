@@ -15,6 +15,51 @@ $MaxSizeBytes = 10 * 1024 * 1024
 $ForbiddenNetworkDlls = @('ws2_32.dll', 'winhttp.dll', 'wininet.dll', 'dnsapi.dll')
 $ExpectedIconSizes = @(16, 24, 32, 48, 64, 128, 256)
 
+function Publish-ReleaseFiles {
+    param(
+        [Parameter(Mandatory = $true)][string]$Candidate,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $checksum = Join-Path (Split-Path -Parent $Destination) 'SHA256SUMS.txt'
+    $stagedChecksum = "$Candidate.sha256"
+    $backup = "$Candidate.previous"
+    $digest = (Get-FileHash -LiteralPath $Candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+    $line = "$digest  $(Split-Path -Leaf $Destination)`r`n"
+    try {
+        [System.IO.File]::WriteAllText($stagedChecksum, $line, [Text.Encoding]::ASCII)
+        $hadPrevious = [System.IO.File]::Exists($Destination)
+        if ($hadPrevious) {
+            [System.IO.File]::Replace($Candidate, $Destination, $backup)
+        } else {
+            [System.IO.File]::Move($Candidate, $Destination)
+        }
+        try {
+            if ([System.IO.File]::Exists($checksum)) {
+                [System.IO.File]::Replace($stagedChecksum, $checksum, [NullString]::Value)
+            } else {
+                [System.IO.File]::Move($stagedChecksum, $checksum)
+            }
+        } catch {
+            # A locked checksum must not leave a new EXE next to an old digest.
+            # Keep the backup for manual recovery if Windows also blocks rollback.
+            if ($hadPrevious) {
+                [System.IO.File]::Replace($backup, $Destination, [NullString]::Value)
+            } else {
+                [System.IO.File]::Move($Destination, $Candidate)
+            }
+            throw
+        }
+        if ($hadPrevious) {
+            Remove-Item -LiteralPath $backup -Force -ErrorAction Continue
+        }
+        Write-Host "SHA-256           : $digest"
+    } finally {
+        if (Test-Path -LiteralPath $stagedChecksum) {
+            Remove-Item -LiteralPath $stagedChecksum -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Invoke-NativeTool {
     param(
         [Parameter(Mandatory = $true)][string]$Exe,
@@ -439,11 +484,7 @@ try {
         }
     }
 
-    if (Test-Path -LiteralPath $PublishedPath) {
-        [System.IO.File]::Replace($ExePath, $PublishedPath, [NullString]::Value)
-    } else {
-        [System.IO.File]::Move($ExePath, $PublishedPath)
-    }
+    Publish-ReleaseFiles -Candidate $ExePath -Destination $PublishedPath
     Write-Host "Release packaging completed successfully: $PublishedPath"
 }
 finally {

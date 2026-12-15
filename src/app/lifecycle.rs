@@ -1,10 +1,20 @@
 use crate::config::types::{AudioMode, CaptureStatus, NormalizedRoi, UiEvent, WindowIdentity};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// A platform adapter wakes its event loop. Workers never own UI or HWND objects.
 pub trait UiWake: std::fmt::Debug + Send + Sync + 'static {
     fn notify(&self);
+}
+
+/// The writer cannot wait on the analysis queue: analysis may itself be
+/// waiting for a writer slot. Drain these small notices before considering a
+/// new frame. A generation change discards all notices from the old recording.
+#[derive(Debug, Clone)]
+pub(super) struct Invalidation {
+    pub ids: Vec<u64>,
+    pub failed_write: bool,
 }
 
 /// Consolidated lifecycle state protected by a single mutex so generation checks, flag
@@ -22,6 +32,7 @@ pub struct RuntimeLifecycleState {
     pub suspended: bool,
     pub target_started: bool,
     recording_mode: AudioMode,
+    invalidations: Vec<Invalidation>,
     // Latch interruptions shorter than the audio worker's polling interval.
     audio_pause_pending: bool,
     pub latest_status: CaptureStatus,
@@ -43,6 +54,7 @@ impl Default for RuntimeLifecycleState {
             suspended: false,
             target_started: false,
             recording_mode: AudioMode::Off,
+            invalidations: Vec::new(),
             audio_pause_pending: false,
             latest_status: CaptureStatus::Idle,
             reconnected_target: None,
@@ -93,6 +105,8 @@ pub struct SharedRuntimeState {
     lifecycle: Mutex<RuntimeLifecycleState>,
     effective_roi: Mutex<NormalizedRoi>,
     active_session_id: Mutex<Option<String>>,
+    gallery_dirty: AtomicBool,
+    status_dirty: AtomicBool,
 }
 
 impl Default for SharedRuntimeState {
@@ -108,6 +122,8 @@ impl SharedRuntimeState {
             lifecycle: Mutex::new(RuntimeLifecycleState::default()),
             effective_roi: Mutex::new(NormalizedRoi::full()),
             active_session_id: Mutex::new(None),
+            gallery_dirty: AtomicBool::new(false),
+            status_dirty: AtomicBool::new(false),
         }
     }
 
@@ -144,18 +160,71 @@ impl SharedRuntimeState {
     }
 
     pub fn emit_ui_event(&self, tx: &Sender<UiEvent>, event: UiEvent) {
-        if let UiEvent::StatusChanged(ref status) = event {
+        let wake = if let UiEvent::StatusChanged(ref status) = event {
             let mut guard = self.lock_lifecycle();
             guard.latest_status = status.clone();
-            let sent = tx.try_send(event).is_ok();
-            drop(guard);
-            if sent {
-                self.notify_ui();
-            }
-            return;
-        }
-        if tx.try_send(event).is_ok() {
+            self.queue_ui_event(tx, event)
+        } else {
+            self.queue_ui_event(tx, event)
+        };
+        if wake {
             self.notify_ui();
+        }
+    }
+
+    /// May be called under the lifecycle lock. Wake the platform only after
+    /// releasing it, including when the UI drained the queue during overflow.
+    fn queue_ui_event(&self, tx: &Sender<UiEvent>, event: UiEvent) -> bool {
+        match tx.try_send(event) {
+            Ok(()) | Err(TrySendError::Full(UiEvent::RecordingChanged(_))) => true,
+            Err(TrySendError::Full(UiEvent::StatusChanged(_))) => {
+                self.status_dirty.store(true, Ordering::Release);
+                true
+            }
+            Err(TrySendError::Full(
+                UiEvent::SessionStarted
+                | UiEvent::SlideCaptured { .. }
+                | UiEvent::SlideReappeared { .. }
+                | UiEvent::SlidesDeleted { .. }
+                | UiEvent::SessionDeleted { .. }
+                | UiEvent::EmptySessionsCleaned { .. }
+                | UiEvent::GalleryReconciled { .. }
+                | UiEvent::SessionsUpdated(_),
+            )) => {
+                self.mark_gallery_dirty();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(super) fn take_missed_status(&self) -> Option<CaptureStatus> {
+        self.status_dirty
+            .swap(false, Ordering::AcqRel)
+            .then(|| self.latest_status())
+    }
+
+    pub(super) fn mark_gallery_dirty(&self) {
+        self.gallery_dirty.store(true, Ordering::Release);
+    }
+
+    pub(super) fn take_gallery_dirty(&self) -> bool {
+        self.gallery_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub(super) fn invalidate_slides(&self, generation: u64, ids: Vec<u64>, failed_write: bool) {
+        let mut st = self.lock_lifecycle();
+        if generation != 0 && st.generation == generation && !st.shutdown_requested {
+            st.invalidations.push(Invalidation { ids, failed_write });
+        }
+    }
+
+    pub(super) fn take_invalidations(&self, generation: u64) -> Vec<Invalidation> {
+        let mut st = self.lock_lifecycle();
+        if generation == st.generation {
+            std::mem::take(&mut st.invalidations)
+        } else {
+            Vec::new()
         }
     }
 
@@ -182,7 +251,7 @@ impl SharedRuntimeState {
                 }
                 if let Some(status) = status {
                     st.latest_status = status.clone();
-                    sent = tx.try_send(UiEvent::StatusChanged(status)).is_ok();
+                    sent = self.queue_ui_event(tx, UiEvent::StatusChanged(status));
                 }
                 true
             } else {
@@ -212,7 +281,7 @@ impl SharedRuntimeState {
                     UiEvent::RecordingChanged(mode) => st.recording_mode = *mode,
                     _ => {}
                 }
-                sent = tx.try_send(event).is_ok();
+                sent = self.queue_ui_event(tx, event);
                 true
             } else {
                 false
@@ -251,9 +320,7 @@ impl SharedRuntimeState {
             };
             if emit_idle {
                 st.latest_status = CaptureStatus::Idle;
-                sent = tx
-                    .try_send(UiEvent::StatusChanged(CaptureStatus::Idle))
-                    .is_ok();
+                sent = self.queue_ui_event(tx, UiEvent::StatusChanged(CaptureStatus::Idle));
             }
             st.generation
         };
@@ -375,6 +442,7 @@ impl SharedRuntimeState {
     pub fn bump_generation(&self) -> u64 {
         let mut st = self.lock_lifecycle();
         st.generation = st.generation.saturating_add(1);
+        st.invalidations.clear();
         st.generation
     }
 
@@ -479,5 +547,28 @@ mod tests {
             UiEvent::RecordingChanged(AudioMode::SystemAndMic)
         ));
         assert_eq!(shared.recording_mode(), AudioMode::Off);
+    }
+
+    #[test]
+    fn congested_ui_coalesces_rescan_and_invalidations_stay_in_their_generation() {
+        let state = SharedRuntimeState::new();
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        tx.send(UiEvent::SessionStarted).unwrap();
+        for _ in 0..30 {
+            state.emit_ui_event(&tx, UiEvent::SessionsUpdated(Vec::new()));
+        }
+        assert!(state.take_gallery_dirty());
+        assert!(!state.take_gallery_dirty());
+        let old = state.begin_new_generation(false);
+        state.invalidate_slides(old, vec![1], true);
+        let current = state.begin_new_generation(false);
+        state.invalidate_slides(old, vec![2], true);
+        state.invalidate_slides(current, vec![1, 3], false);
+        assert!(state.take_invalidations(old).is_empty());
+        let updates = state.take_invalidations(current);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].ids, [1, 3]);
+        assert!(!updates[0].failed_write);
+        assert!(state.take_invalidations(current).is_empty());
     }
 }

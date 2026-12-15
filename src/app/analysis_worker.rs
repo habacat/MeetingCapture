@@ -12,7 +12,7 @@ use crate::vision::{
     RegionDecision, RegionDetector, SlideCandidate, SlideDetector, blake3_hex_bytes,
 };
 use chrono::Utc;
-use crossbeam_channel::{Receiver, Select, Sender, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Select, SendTimeoutError, Sender, bounded};
 use std::time::{Duration, Instant};
 
 const ANALYSIS_TICK_INTERVAL: Duration = Duration::from_millis(50);
@@ -29,6 +29,7 @@ struct AnalysisWorkerState {
     region_detector: RegionDetector,
     slide_detector: SlideDetector,
     deduplicator: Deduplicator,
+    reference_slide_id: Option<u64>,
     current_app_kind: AppKind,
     manual_roi: Option<NormalizedRoi>,
     last_reported_roi: Option<(NormalizedRoi, RoiSource)>,
@@ -58,36 +59,45 @@ impl AnalysisWorkerState {
         self.next_high_res_req_id = self.next_high_res_req_id.wrapping_add(1);
 
         let (reply_tx, reply_rx) = bounded(1);
-        let cmd = CaptureThreadCmd::Control(CaptureControlCmd::RequestHighResRoi {
+        let mut cmd = CaptureThreadCmd::Control(CaptureControlCmd::RequestHighResRoi {
             request_id: req_id,
             generation,
             roi,
             reply: reply_tx,
         });
-        if let Err(err) = self
-            .capture_ctrl_tx
-            .send_timeout(cmd, HIGH_RES_REPLY_TIMEOUT)
-        {
-            tracing::warn!(error = %err, "RequestHighResRoi send_timeout failed");
-            return Err(format!("capture command queue busy ({err})"));
-        }
-        match reply_rx.recv_timeout(HIGH_RES_REPLY_TIMEOUT) {
-            Ok(Ok(raw)) => {
-                if generation != self.active_generation
-                    || generation != self.ctx.shared.generation()
-                    || self.ctx.shared.is_shutdown_requested()
-                {
-                    return Err("capture session generation changed".to_string());
+        // Queueing and readback share a single deadline. Periodically verify
+        // ownership even when a driver stalls and retains the reply sender.
+        let deadline = Instant::now() + HIGH_RES_REPLY_TIMEOUT;
+        let wait_slice = || {
+            if generation != self.ctx.shared.generation() || self.ctx.shared.is_shutdown_requested()
+            {
+                return Err("capture session generation changed".to_owned());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("capture thread timed out waiting for frame".to_owned());
+            }
+            Ok(left.min(Duration::from_millis(25)))
+        };
+        loop {
+            match self.capture_ctrl_tx.send_timeout(cmd, wait_slice()?) {
+                Ok(()) => break,
+                Err(SendTimeoutError::Timeout(retry)) => cmd = retry,
+                Err(SendTimeoutError::Disconnected(_)) => {
+                    return Err("capture thread stopped".into());
                 }
-                Ok(raw)
             }
-            Ok(Err(err)) => {
-                tracing::warn!(error = %err, "RequestHighResRoi returned error");
-                Err(err.to_string())
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "RequestHighResRoi timed out");
-                Err("capture thread timed out waiting for frame".to_string())
+        }
+        loop {
+            match reply_rx.recv_timeout(wait_slice()?) {
+                Ok(result) => {
+                    wait_slice()?;
+                    return result.map_err(|err| err.to_string());
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("capture thread stopped before readback".into());
+                }
             }
         }
     }
@@ -224,12 +234,35 @@ impl AnalysisWorkerState {
         }
     }
 
+    fn apply_writer_feedback(&mut self) {
+        for notice in self.ctx.shared.take_invalidations(self.active_generation) {
+            self.deduplicator.remove_slides(&notice.ids);
+            if notice.failed_write
+                && self
+                    .reference_slide_id
+                    .is_some_and(|id| notice.ids.contains(&id))
+            {
+                self.slide_detector.forget_unsaved_reference();
+                self.reference_slide_id = None;
+            }
+        }
+    }
+
     fn handle_candidate(&mut self, candidate: SlideCandidate, is_manual: bool, generation: u64) {
         if generation != self.active_generation || !self.session_running {
             return;
         }
 
-        let fp = candidate.to_fingerprint_input();
+        self.slide_detector.finish_readback();
+        // Move the buffers into the fingerprint and then on to the writer.
+        let fp = crate::vision::SlideFingerprintInput {
+            blake3_hex: candidate.blake3_hex,
+            phash: candidate.phash,
+            low_res: candidate.low_res,
+            high_res: candidate.high_res,
+            block_luma_means: candidate.block_luma_means,
+            mono_ms: candidate.mono_ms,
+        };
         let decision = self.deduplicator.check_and_register(
             &fp,
             &self.config.vision_thresholds,
@@ -238,11 +271,15 @@ impl AnalysisWorkerState {
             is_manual,
         );
 
+        // Manual snapshots only seed the detector when no reference exists.
+        if !is_manual || self.reference_slide_id.is_none() {
+            self.reference_slide_id = self.deduplicator.active_slide_id();
+        }
         match decision {
             DedupDecision::AcceptNew { slide_id } => {
-                let frame = candidate
+                let frame = fp
                     .high_res
-                    .unwrap_or_else(|| gray_to_rgba_frame(&candidate.low_res));
+                    .unwrap_or_else(|| gray_to_rgba_frame(&fp.low_res));
                 tracing::info!(
                     slide_id,
                     width = frame.width,
@@ -260,7 +297,7 @@ impl AnalysisWorkerState {
                     height: frame.height,
                     captured_at_utc: Utc::now().to_rfc3339(),
                     captured_mono_ms: candidate.mono_ms,
-                    blake3_hex: candidate.blake3_hex,
+                    blake3_hex: fp.blake3_hex,
                     phash: candidate.phash,
                     capture_reason: candidate.reason,
                     roi_used: candidate.roi_used,
@@ -363,6 +400,7 @@ impl AnalysisWorkerState {
                 });
         }
 
+        self.apply_writer_feedback();
         self.ctx.metrics.record_frame_analyzed();
 
         let (decision, detector_roi, pre_cropped_roi) =
@@ -452,6 +490,7 @@ impl AnalysisWorkerState {
         }
 
         let now_ms = monotonic_ms();
+        self.apply_writer_feedback();
         let actions = self.slide_detector.tick(now_ms, None);
         let generation = self.active_generation;
         self.process_detector_actions(actions, None, generation);
@@ -462,6 +501,7 @@ impl AnalysisWorkerState {
             return;
         }
         let generation = self.active_generation;
+        self.apply_writer_feedback();
         let flush_actions = self.slide_detector.flush_pending(monotonic_ms(), None);
         for action in flush_actions {
             if let DetectorAction::CandidateReady(candidate) = action {
@@ -481,6 +521,7 @@ impl AnalysisWorkerState {
         self.slide_detector.reset();
         self.region_detector.reset();
         self.deduplicator.clear();
+        self.reference_slide_id = None;
         while self.frame_rx.try_recv().is_ok() {}
         let _ = self.writer_tx.send(SaveSlideTask::CompleteActiveSession);
     }
@@ -566,6 +607,7 @@ impl AnalysisWorkerState {
                 self.region_detector = RegionDetector::with_thresholds(&config.vision_thresholds);
                 self.slide_detector = SlideDetector::from_config(&config);
                 self.deduplicator.clear();
+                self.reference_slide_id = None;
                 while self.frame_rx.try_recv().is_ok() {}
                 if self
                     .writer_tx
@@ -684,6 +726,7 @@ impl AnalysisWorkerState {
                 else {
                     return;
                 };
+                self.apply_writer_feedback();
                 let candidate = self.slide_detector.make_manual_candidate(
                     low_res,
                     Some(raw),
@@ -705,6 +748,9 @@ impl AnalysisWorkerState {
             AnalysisControlCmd::ExportCheckpoint(ack) => {
                 // Order export after pending manual snapshots and the final slide on stop.
                 let _ = self.writer_tx.send(SaveSlideTask::ExportCheckpoint(ack));
+            }
+            AnalysisControlCmd::LatestExportable(reply) => {
+                let _ = self.writer_tx.send(SaveSlideTask::LatestExportable(reply));
             }
             AnalysisControlCmd::StopSession => {
                 if self.session_running {
@@ -862,6 +908,7 @@ pub fn spawn_analysis_thread(
                 region_detector,
                 slide_detector,
                 deduplicator: Deduplicator::new(),
+                reference_slide_id: None,
                 current_app_kind: AppKind::Unknown,
                 manual_roi: None,
                 last_reported_roi: None,

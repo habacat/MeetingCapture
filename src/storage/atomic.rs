@@ -180,7 +180,7 @@ where
     let (tmp_path, file) = create_unique_sibling_tmp(path, pid)?;
 
     let write_res = (|| -> Result<()> {
-        let mut writer = BufWriter::new(file);
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
         writer_fn(&mut writer)?;
         writer.flush()?;
         let file = writer
@@ -239,8 +239,10 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(value)?;
-    write_bytes_atomic(path, &bytes)
+    write_with_atomic(path, |writer| {
+        serde_json::to_writer_pretty(writer, value)?;
+        Ok(())
+    })
 }
 
 fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -309,8 +311,13 @@ pub fn frame_to_rgb8_bytes(frame: &RawImageFrame) -> Result<Vec<u8>> {
 
     let pixel_count = (frame.width as usize).saturating_mul(frame.height as usize);
     let mut rgb = Vec::with_capacity(pixel_count.saturating_mul(3));
-    for chunk in frame.data.as_chunks::<4>().0 {
-        let (r, g, b, a) = match frame.format {
+    append_rgb_over_white(&mut rgb, &frame.data, frame.format);
+    Ok(rgb)
+}
+
+pub(crate) fn append_rgb_over_white(rgb: &mut Vec<u8>, data: &[u8], format: PixelFormat) {
+    for chunk in data.as_chunks::<4>().0 {
+        let (r, g, b, a) = match format {
             PixelFormat::Rgba8 => (chunk[0], chunk[1], chunk[2], chunk[3]),
             PixelFormat::Bgra8 => (chunk[2], chunk[1], chunk[0], chunk[3]),
         };
@@ -326,7 +333,6 @@ pub fn frame_to_rgb8_bytes(frame: &RawImageFrame) -> Result<Vec<u8>> {
             rgb.push(((b as u16 * alpha + 255 * inv + 127) / 255) as u8);
         }
     }
-    Ok(rgb)
 }
 
 /// Applies optional endpoint-preserving channel quantization to tightly pack flat slide regions
@@ -383,24 +389,36 @@ pub fn resize_frame_to_resolution(
     if new_w == frame.width && new_h == frame.height {
         return Ok(frame.clone());
     }
-    let rgba_bytes = frame_to_rgba8_bytes(frame)?;
-    let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(frame.width, frame.height, rgba_bytes).ok_or_else(|| {
-            MeetingCaptureError::InvalidArgument(
-                "Failed to construct ImageBuffer for resolution scaling".to_string(),
-            )
-        })?;
     let filter = match quality {
         ImageQuality::Lossless | ImageQuality::High => FilterType::Lanczos3,
         ImageQuality::Balanced => FilterType::CatmullRom,
         ImageQuality::Compact => FilterType::Triangle,
     };
-    let resized = image::imageops::resize(&img, new_w, new_h, filter);
+    resize_to_rgba(frame, new_w, new_h, filter)
+}
+
+/// The filter operates on each channel independently. Borrow the source and
+/// reorder BGRA channels only on the smaller output, preserving alpha.
+fn resize_to_rgba(
+    frame: &RawImageFrame,
+    width: u32,
+    height: u32,
+    filter: FilterType,
+) -> Result<RawImageFrame> {
+    let img: ImageBuffer<Rgba<u8>, &[u8]> =
+        ImageBuffer::from_raw(frame.width, frame.height, frame.data.as_slice())
+            .ok_or_else(|| MeetingCaptureError::InvalidArgument("Invalid image buffer".into()))?;
+    let mut data = image::imageops::resize(&img, width, height, filter).into_raw();
+    if frame.format == PixelFormat::Bgra8 {
+        for px in data.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+    }
     Ok(RawImageFrame {
-        width: new_w,
-        height: new_h,
+        width,
+        height,
         format: PixelFormat::Rgba8,
-        data: resized.into_raw(),
+        data,
     })
 }
 
@@ -410,12 +428,28 @@ pub fn encode_png_bytes_with_quality(
     quality: ImageQuality,
 ) -> Result<Vec<u8>> {
     let mut png_buf = Vec::new();
+    encode_png_to(&mut png_buf, frame, quality)?;
+    Ok(png_buf)
+}
+
+fn encode_png_to(writer: impl Write, frame: &RawImageFrame, quality: ImageQuality) -> Result<()> {
+    if frame.width == 0 || frame.height == 0 || !frame.is_valid() {
+        return Err(MeetingCaptureError::InvalidArgument(
+            "Invalid PNG input frame".into(),
+        ));
+    }
     match quality {
         ImageQuality::Lossless => {
-            let rgba_bytes = frame_to_rgba8_bytes(frame)?;
-            let encoder = PngEncoder::new(&mut png_buf);
-            encoder.write_image(
-                &rgba_bytes,
+            let converted;
+            let pixels = match frame.format {
+                PixelFormat::Rgba8 => &frame.data,
+                PixelFormat::Bgra8 => {
+                    converted = frame_to_rgba8_bytes(frame)?;
+                    &converted
+                }
+            };
+            PngEncoder::new(writer).write_image(
+                pixels,
                 frame.width,
                 frame.height,
                 ExtendedColorType::Rgba8,
@@ -424,30 +458,25 @@ pub fn encode_png_bytes_with_quality(
         ImageQuality::High | ImageQuality::Balanced | ImageQuality::Compact => {
             let mut rgb_bytes = frame_to_rgb8_bytes(frame)?;
             quantize_rgb_in_place(&mut rgb_bytes, quality);
-            let encoder = PngEncoder::new_with_quality(
-                &mut png_buf,
-                CompressionType::Best,
-                PngFilterType::Adaptive,
-            );
-            encoder.write_image(
-                &rgb_bytes,
-                frame.width,
-                frame.height,
-                ExtendedColorType::Rgb8,
-            )?;
+            PngEncoder::new_with_quality(writer, CompressionType::Best, PngFilterType::Adaptive)
+                .write_image(
+                    &rgb_bytes,
+                    frame.width,
+                    frame.height,
+                    ExtendedColorType::Rgb8,
+                )?;
         }
     }
-    Ok(png_buf)
+    Ok(())
 }
 
-/// Encodes `frame` as PNG honoring `quality` and writes it atomically to `path`.
+/// File exports encode directly to the atomic sibling, without a second PNG buffer.
 pub fn encode_png_atomic_with_quality(
     path: &Path,
     frame: &RawImageFrame,
     quality: ImageQuality,
 ) -> Result<()> {
-    let png_buf = encode_png_bytes_with_quality(frame, quality)?;
-    write_bytes_atomic(path, &png_buf)
+    write_with_atomic(path, |writer| encode_png_to(writer, frame, quality))
 }
 
 /// Encodes `frame` losslessly as PNG (`Rgba8`) and writes it atomically to `path`.
@@ -494,46 +523,26 @@ pub fn generate_thumbnail_png_atomic(
     thumb_path: &Path,
     max_side: u32,
 ) -> Result<RawImageFrame> {
-    if max_side == 0 {
+    let thumb = make_thumbnail(slide_frame, max_side)?;
+    encode_png_atomic(thumb_path, &thumb)?;
+    Ok(thumb)
+}
+
+pub(super) fn make_thumbnail(frame: &RawImageFrame, max_side: u32) -> Result<RawImageFrame> {
+    if max_side == 0 || frame.width == 0 || frame.height == 0 || !frame.is_valid() {
         return Err(MeetingCaptureError::InvalidArgument(
-            "Thumbnail max_side must be > 0".to_string(),
+            "Invalid thumbnail dimensions or pixels".into(),
         ));
     }
-
-    let rgba_bytes = frame_to_rgba8_bytes(slide_frame)?;
-    let (w, h) = (slide_frame.width, slide_frame.height);
-
-    let thumb_frame = if w <= max_side && h <= max_side {
-        RawImageFrame {
-            width: w,
-            height: h,
+    let (width, height) =
+        crate::vision::types::compute_downscaled_dims(frame.width, frame.height, max_side);
+    if (width, height) == (frame.width, frame.height) {
+        return Ok(RawImageFrame {
+            width,
+            height,
             format: PixelFormat::Rgba8,
-            data: rgba_bytes,
-        }
-    } else {
-        let (new_w, new_h) = if w >= h {
-            let scaled_h = ((h as f64 * max_side as f64) / w as f64).round().max(1.0) as u32;
-            (max_side, scaled_h)
-        } else {
-            let scaled_w = ((w as f64 * max_side as f64) / h as f64).round().max(1.0) as u32;
-            (scaled_w, max_side)
-        };
-
-        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, rgba_bytes)
-            .ok_or_else(|| {
-                MeetingCaptureError::InvalidArgument(
-                    "Failed to construct ImageBuffer from RawImageFrame".to_string(),
-                )
-            })?;
-        let resized = image::imageops::resize(&img, new_w, new_h, FilterType::Triangle);
-        RawImageFrame {
-            width: new_w,
-            height: new_h,
-            format: PixelFormat::Rgba8,
-            data: resized.into_raw(),
-        }
-    };
-
-    encode_png_atomic(thumb_path, &thumb_frame)?;
-    Ok(thumb_frame)
+            data: frame_to_rgba8_bytes(frame)?,
+        });
+    }
+    resize_to_rgba(frame, width, height, FilterType::Triangle)
 }

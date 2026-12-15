@@ -21,4 +21,5 @@
 - [构建与测试](docs/BUILD.md) 说明如何从源码运行、验证和打包 Windows 版本。
 - [架构与维护](docs/ARCHITECTURE.md) 说明线程分工、时序和数据恢复。
 - [验证记录](docs/TEST_REPORT.md) 列出已测范围和仍需实测的场景。
+- [性能对照](docs/PERFORMANCE.md) 记录历史课件加载、画面分析、去重和 PDF 导出的五轮实测。
 - [MIT 许可证](LICENSE) · [第三方许可](docs/THIRD_PARTY_LICENSES.md)

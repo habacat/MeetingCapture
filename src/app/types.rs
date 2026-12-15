@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 pub const UI_CMD_CHANNEL_CAP: usize = 64;
 pub const UI_EVENT_CHANNEL_CAP: usize = 512;
+pub(crate) const RECENT_SLIDE_LIMIT: usize = 12;
 pub const CAPTURE_CTRL_CHANNEL_CAP: usize = 32;
 pub const ANALYSIS_FRAME_CHANNEL_CAP: usize = 2;
 pub const ANALYSIS_CTRL_CHANNEL_CAP: usize = 64;
@@ -98,6 +99,7 @@ pub enum AnalysisControlCmd {
     StopSession,
     StopSessionForGeneration(u64),
     ExportCheckpoint(Sender<Option<String>>),
+    LatestExportable(Sender<crate::Result<Option<String>>>),
     Shutdown,
 }
 
@@ -131,7 +133,14 @@ pub enum SaveSlideTask {
         session_id: String,
     },
     CleanEmptySessions,
+    RecoverAndListSessions,
     RefreshSessions,
+    ReconcileGallery,
+    LatestExportable(Sender<crate::Result<Option<String>>>),
+    ResolveFolder {
+        session_id: Option<String>,
+        reply: Sender<crate::Result<std::path::PathBuf>>,
+    },
     ExportCheckpoint(Sender<Option<String>>),
     UpdateImageOptions {
         resolution: ImageResolution,

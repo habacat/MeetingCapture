@@ -750,4 +750,142 @@ mod tests {
         handle.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn failed_first_write_retries_identical_frame_and_stop_cancels_stalled_readback() {
+        use crate::capture::{CaptureControlCmd, CapturedAnalysisFrame, monotonic_ms};
+        use crate::vision::LowResFrame;
+        let dir = unique_temp_dir("retry-identical");
+        let state = Arc::new(SharedRuntimeState::new());
+        let generation = state.begin_new_generation(false);
+        let (events_tx, events) = bounded(32);
+        let ctx = types::WorkerContext {
+            shared: state.clone(),
+            metrics: Arc::new(MetricsTracker::new()),
+            ui_event_tx: events_tx.clone(),
+        };
+        let (writer_tx, writer_rx) = bounded(8);
+        let (ctrl_tx, ctrl_rx) = bounded(8);
+        let (frames_tx, frames_rx) = bounded(2);
+        let (capture_tx, capture_rx) = bounded(4);
+        let timeout = Duration::from_secs(6);
+        let config = AppConfig {
+            capture_mode: CaptureMode::FullPage,
+            stability_wait_ms: 300,
+            ..Default::default()
+        };
+        let writer = writer_worker::spawn_writer_thread(
+            ctx.clone(),
+            dir.clone(),
+            writer_rx,
+            ctrl_tx.clone(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let analysis = analysis_worker::spawn_analysis_thread(
+            ctx,
+            ctrl_rx,
+            frames_rx,
+            capture_tx,
+            writer_tx.clone(),
+            config.clone(),
+        )
+        .unwrap();
+        ctrl_tx
+            .send(AnalysisControlCmd::ResetSession {
+                generation,
+                meeting_name: "test".into(),
+                app_kind: crate::AppKind::Unknown,
+                manual_roi: None,
+                initial_roi: NormalizedRoi::full(),
+                initial_roi_source: RoiSource::FullFrameFallback,
+                config,
+            })
+            .unwrap();
+        let sid = loop {
+            if let UiEvent::SessionsUpdated(list) = events.recv_timeout(timeout).unwrap() {
+                break list[0].session_id.clone();
+            }
+        };
+        let manifest = dir.join("sessions").join(&sid).join("session.json");
+        let saved = std::fs::read(&manifest).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::create_dir(&manifest).unwrap();
+        let pixels = make_test_frame(160, 90, 115);
+        let readback = || {
+            let CaptureThreadCmd::Control(CaptureControlCmd::RequestHighResRoi { reply, .. }) =
+                capture_rx
+                    .recv_timeout(timeout)
+                    .expect("expected a fresh HD request")
+            else {
+                panic!("unexpected capture command")
+            };
+            reply
+        };
+        let manual = || {
+            ctrl_tx
+                .send(AnalysisControlCmd::ManualSnapshot {
+                    generation,
+                    reason: CaptureReason::ManualUiButton,
+                })
+                .unwrap()
+        };
+        manual();
+        readback().send(Ok(pixels.clone())).unwrap();
+        loop {
+            if let UiEvent::Notification { is_error: true, .. } =
+                events.recv_timeout(timeout).unwrap()
+            {
+                break;
+            }
+        }
+        std::fs::remove_dir(&manifest).unwrap();
+        std::fs::write(&manifest, saved).unwrap();
+        frames_tx
+            .send(AnalysisFrameMsg {
+                generation,
+                frame: CapturedAnalysisFrame {
+                    low_res: LowResFrame::from_raw(&pixels, monotonic_ms(), 320).unwrap(),
+                    content_size: crate::PixelSize {
+                        width: 160,
+                        height: 90,
+                    },
+                    roi_used: NormalizedRoi::full(),
+                    active_backend: Default::default(),
+                    used_gpu_scaler: false,
+                },
+            })
+            .unwrap();
+        readback().send(Ok(pixels)).unwrap();
+        loop {
+            if let UiEvent::SlideCaptured { slide, .. } = events.recv_timeout(timeout).unwrap() {
+                assert_eq!((slide.slide_id, slide.index), (2, 1));
+                break;
+            }
+        }
+        // Hold the GPU reply open until after the writer checkpoint. This
+        // reproduces a stalled backend without sleeping in a fake driver.
+        manual();
+        let held = readback();
+        state.stop_active_generation(&events_tx, true);
+        ctrl_tx.send(AnalysisControlCmd::StopSession).unwrap();
+        let (ack, done) = bounded(1);
+        ctrl_tx
+            .send(AnalysisControlCmd::ExportCheckpoint(ack))
+            .unwrap();
+        assert_eq!(
+            done.recv_timeout(Duration::from_millis(1250)).unwrap(),
+            None
+        );
+        assert!(held.send(Ok(make_test_frame(160, 90, 180))).is_err());
+        ctrl_tx.send(AnalysisControlCmd::Shutdown).unwrap();
+        analysis.join().unwrap();
+        writer_tx.send(SaveSlideTask::Shutdown).unwrap();
+        writer.join().unwrap();
+        let persisted = SessionManager::new(&dir).load_session(&sid).unwrap();
+        assert_eq!(persisted.slides.len(), 1);
+        assert_eq!(persisted.status, SessionLifecycleStatus::Completed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

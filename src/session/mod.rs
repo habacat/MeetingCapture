@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod catalog;
+mod removal;
+pub(crate) use catalog::SessionDirectories;
+
 use crate::config::types::{
     AppKind, CaptureReason, ImageQuality, ImageResolution, MeetingCaptureError, NormalizedRoi,
     RawImageFrame, ReappearanceEvent, Result, RoiSource, SessionLifecycleStatus, SessionSummary,
@@ -7,13 +11,12 @@ use crate::config::types::{
 };
 use crate::storage::{
     DEFAULT_THUMBNAIL_MAX_SIDE, decode_png_to_rgba, encode_png_atomic_with_quality,
-    generate_thumbnail_png_atomic, is_reserved_windows_name, is_transient_windows_lock_error,
-    read_bytes_with_retry, resize_frame_to_resolution, sanitize_filename_component,
-    write_json_atomic,
+    generate_thumbnail_png_atomic, is_reserved_windows_name, read_bytes_with_retry,
+    resize_frame_to_resolution, sanitize_filename_component, write_json_atomic,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -104,10 +107,37 @@ impl ActiveSession {
     }
 }
 
+/// Mirrors only durable slides. Rebuilt on bulk deletion and reset at session boundaries.
+#[derive(Debug, Default)]
+struct ActiveIndex {
+    positions: HashMap<u64, usize>,
+    originals: HashSet<String>,
+    thumbnails: HashSet<String>,
+}
+
+impl ActiveIndex {
+    fn record(&mut self, pos: usize, slide: &SlideRecord) {
+        self.positions.insert(slide.slide_id, pos);
+        self.originals.insert(slide.filename.to_ascii_lowercase());
+        self.thumbnails
+            .insert(slide.thumbnail_filename.to_ascii_lowercase());
+    }
+
+    fn from_slides(slides: &[SlideRecord]) -> Self {
+        let mut index = Self::default();
+        for (pos, slide) in slides.iter().enumerate() {
+            index.record(pos, slide);
+        }
+        index
+    }
+}
+
 #[derive(Debug)]
 pub struct SessionManager {
     data_dir: PathBuf,
     active_session: Option<ActiveSession>,
+    active_index: ActiveIndex,
+    catalog: catalog::SummaryCache,
     thumbnail_max_side: u32,
 }
 
@@ -116,6 +146,8 @@ impl SessionManager {
         Self {
             data_dir: data_dir.into(),
             active_session: None,
+            active_index: ActiveIndex::default(),
+            catalog: catalog::SummaryCache::default(),
             thumbnail_max_side: DEFAULT_THUMBNAIL_MAX_SIDE,
         }
     }
@@ -248,22 +280,24 @@ impl SessionManager {
             ));
         }
 
-        let prepared_owned = if resolution != ImageResolution::Original {
-            Some(resize_frame_to_resolution(frame, resolution, quality)?)
-        } else {
-            None
-        };
+        let prepared_owned =
+            if crate::storage::compute_scaled_dimensions(frame.width, frame.height, resolution)
+                != (frame.width, frame.height)
+            {
+                Some(resize_frame_to_resolution(frame, resolution, quality)?)
+            } else {
+                None
+            };
         let effective_frame = prepared_owned.as_ref().unwrap_or(frame);
 
         let active = self.active_session.as_mut().ok_or_else(|| {
             MeetingCaptureError::Session("Cannot append slide without an active session".into())
         })?;
 
-        if active
-            .manifest
-            .slides
-            .iter()
-            .any(|s| s.slide_id == slide_record.slide_id)
+        if self
+            .active_index
+            .positions
+            .contains_key(&slide_record.slide_id)
         {
             return Err(MeetingCaptureError::Session(format!(
                 "Duplicate slide_id {} in active session {}",
@@ -271,40 +305,10 @@ impl SessionManager {
             )));
         }
 
-        let max_existing_idx = active
-            .manifest
-            .slides
-            .iter()
-            .map(|s| s.index)
-            .max()
-            .unwrap_or(0);
         let prev_next_slide_index = active.manifest.next_slide_index;
         if slide_record.index == 0 {
-            let next_idx = active
-                .manifest
-                .next_slide_index
-                .max(max_existing_idx.saturating_add(1))
-                .max(1);
-            slide_record.index = next_idx;
+            slide_record.index = prev_next_slide_index.max(1);
         }
-        active.manifest.next_slide_index = active
-            .manifest
-            .next_slide_index
-            .max(slide_record.index.saturating_add(1))
-            .max(1);
-
-        let used_slide_files: HashSet<String> = active
-            .manifest
-            .slides
-            .iter()
-            .map(|s| s.filename.to_ascii_lowercase())
-            .collect();
-        let used_thumb_files: HashSet<String> = active
-            .manifest
-            .slides
-            .iter()
-            .map(|s| s.thumbnail_filename.to_ascii_lowercase())
-            .collect();
 
         let base_slide_name = normalize_child_png_name(
             &slide_record.filename,
@@ -314,28 +318,16 @@ impl SessionManager {
             &slide_record.thumbnail_filename,
             &format!("thumb_{:04}.png", slide_record.index),
         );
-        slide_record.filename = match disambiguate_unique_png_name(
+        slide_record.filename = disambiguate_unique_png_name(
             &base_slide_name,
-            &used_slide_files,
+            &self.active_index.originals,
             &active.slides_dir,
-        ) {
-            Ok(name) => name,
-            Err(err) => {
-                active.manifest.next_slide_index = prev_next_slide_index;
-                return Err(err);
-            }
-        };
-        slide_record.thumbnail_filename = match disambiguate_unique_png_name(
+        )?;
+        slide_record.thumbnail_filename = disambiguate_unique_png_name(
             &base_thumb_name,
-            &used_thumb_files,
+            &self.active_index.thumbnails,
             &active.thumbnails_dir,
-        ) {
-            Ok(name) => name,
-            Err(err) => {
-                active.manifest.next_slide_index = prev_next_slide_index;
-                return Err(err);
-            }
-        };
+        )?;
         slide_record.width = effective_frame.width;
         slide_record.height = effective_frame.height;
         slide_record.roi_used = NormalizedRoi::new_clamped(
@@ -348,16 +340,14 @@ impl SessionManager {
         let slide_path = active.slides_dir.join(&slide_record.filename);
         let thumb_path = active.thumbnails_dir.join(&slide_record.thumbnail_filename);
 
-        if let Err(err) = encode_png_atomic_with_quality(&slide_path, effective_frame, quality) {
-            active.manifest.next_slide_index = prev_next_slide_index;
-            return Err(err);
-        }
+        encode_png_atomic_with_quality(&slide_path, effective_frame, quality)?;
         if let Err(err) = generate_thumbnail_png_atomic(effective_frame, &thumb_path, max_side) {
-            active.manifest.next_slide_index = prev_next_slide_index;
             let _ = std::fs::remove_file(&slide_path);
             return Err(err);
         }
 
+        active.manifest.next_slide_index =
+            prev_next_slide_index.max(slide_record.index.saturating_add(1));
         active.manifest.slides.push(slide_record);
         if let Err(err) = write_json_atomic(&active.manifest_path, &active.manifest) {
             active.manifest.slides.pop();
@@ -367,6 +357,8 @@ impl SessionManager {
             return Err(err);
         }
 
+        let pos = active.manifest.slides.len() - 1;
+        self.active_index.record(pos, &active.manifest.slides[pos]);
         Ok(())
     }
 
@@ -377,11 +369,11 @@ impl SessionManager {
             )
         })?;
 
-        let slide_pos = active
-            .manifest
-            .slides
-            .iter()
-            .position(|s| s.slide_id == slide_id)
+        let slide_pos = self
+            .active_index
+            .positions
+            .get(&slide_id)
+            .copied()
             .ok_or_else(|| {
                 MeetingCaptureError::Session(format!(
                     "Slide id {slide_id} not found in active session {}",
@@ -399,16 +391,19 @@ impl SessionManager {
     }
 
     pub fn delete_slides(&mut self, session_id: &str, slide_ids: &[u64]) -> Result<Vec<u64>> {
-        let session_dir = self.resolve_session_dir(session_id)?;
-        let manifest_path = session_dir.join(SESSION_MANIFEST_FILE);
-        let slides_dir = session_dir.join(SLIDES_SUBDIR);
-        let thumbs_dir = session_dir.join(THUMBNAILS_SUBDIR);
-
         if slide_ids.is_empty() {
             return Ok(Vec::new());
         }
-
+        let session_dir = self.unique_session_dir(session_id)?;
+        let manifest_path = session_dir.join(SESSION_MANIFEST_FILE);
         let mut manifest = read_manifest(&manifest_path, &session_dir)?;
+        if manifest.session_id != session_id {
+            return Err(MeetingCaptureError::Session(
+                "Meeting changed before deletion".into(),
+            ));
+        }
+        let slides_dir = session_dir.join(SLIDES_SUBDIR);
+        let thumbs_dir = session_dir.join(THUMBNAILS_SUBDIR);
         let delete_set: HashSet<u64> = slide_ids.iter().copied().collect();
 
         let mut deleted_ids = Vec::new();
@@ -452,6 +447,9 @@ impl SessionManager {
             .max(1);
 
         if !deleted_ids.is_empty() {
+            self.check_session_location(&session_dir)?;
+            removal::check_asset_dirs(&session_dir)?;
+            removal::check_files(&files_to_unlink)?;
             // Commit updated manifest atomically BEFORE unlinking PNG files so a write error
             // or crash never leaves session.json referencing already-deleted images.
             write_json_atomic(&manifest_path, &manifest)?;
@@ -463,6 +461,7 @@ impl SessionManager {
                     _ => active.session_dir == session_dir,
                 };
                 if same_dir {
+                    self.active_index = ActiveIndex::from_slides(&manifest.slides);
                     active.manifest = manifest;
                 }
             }
@@ -500,44 +499,8 @@ impl SessionManager {
         next.status = SessionLifecycleStatus::Completed;
         write_json_atomic(&active.manifest_path, &next)?;
         self.active_session = None;
+        self.active_index = ActiveIndex::default();
         Ok(())
-    }
-
-    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        let root = self.sessions_dir();
-        if !root.exists() {
-            return Ok(Vec::new());
-        }
-
-        let mut summaries = Vec::new();
-        for entry in std::fs::read_dir(&root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let manifest_path = path.join(SESSION_MANIFEST_FILE);
-            if !manifest_path.exists() {
-                continue;
-            }
-            match read_manifest(&manifest_path, &path) {
-                Ok(manifest) => summaries.push(manifest.to_summary()),
-                Err(err) => {
-                    tracing::warn!(
-                        path = %manifest_path.display(),
-                        error = %err,
-                        "Skipping unreadable session manifest"
-                    );
-                }
-            }
-        }
-
-        summaries.sort_by(|a, b| {
-            b.start_time_utc
-                .cmp(&a.start_time_utc)
-                .then_with(|| b.dir_name.cmp(&a.dir_name))
-        });
-        Ok(summaries)
     }
 
     pub fn load_session(&self, session_id: &str) -> Result<SessionManifest> {
@@ -549,47 +512,40 @@ impl SessionManager {
         &self,
         session_id: &str,
     ) -> Result<(PathBuf, SessionManifest)> {
-        let dir = self.resolve_session_dir(session_id)?;
-        let manifest = read_manifest(&dir.join(SESSION_MANIFEST_FILE), &dir)?;
-        Ok((dir, manifest))
-    }
-
-    pub fn resolve_session_dir(&self, session_id: &str) -> Result<PathBuf> {
         if !is_safe_session_lookup_id(session_id) {
             return Err(MeetingCaptureError::Session(format!(
                 "Invalid session identifier '{session_id}'"
             )));
         }
-        let root = self.sessions_dir();
-        if is_safe_child_filename(session_id) {
-            let direct = root.join(session_id);
-            if direct.is_dir() && direct.join(SESSION_MANIFEST_FILE).exists() {
-                return Ok(direct);
-            }
-        }
+        let list = self.list_sessions()?;
+        let dir = SessionDirectories::from_list(&list).unique(session_id)?;
+        self.load_listed_session(session_id, dir)
+    }
 
-        if root.exists() {
-            for entry in std::fs::read_dir(&root)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let manifest_path = path.join(SESSION_MANIFEST_FILE);
-                if !manifest_path.exists() {
-                    continue;
-                }
-                if let Ok(manifest) = read_manifest(&manifest_path, &path)
-                    && (manifest.session_id == session_id || manifest.dir_name == session_id)
-                {
-                    return Ok(path);
-                }
-            }
+    /// A gallery selection already has the actual directory name, including
+    /// after an external rename. Do not scan and parse unrelated meetings.
+    pub(crate) fn load_listed_session(
+        &self,
+        id: &str,
+        dir_name: &str,
+    ) -> Result<(PathBuf, SessionManifest)> {
+        if !is_safe_child_filename(dir_name) || !is_safe_session_lookup_id(id) {
+            return Err(MeetingCaptureError::Session(
+                "Invalid gallery selection".into(),
+            ));
         }
+        let dir = self.sessions_dir().join(dir_name);
+        let manifest = read_manifest(&dir.join(SESSION_MANIFEST_FILE), &dir)?;
+        if manifest.session_id != id {
+            return Err(MeetingCaptureError::Session(
+                "Meeting changed during selection".into(),
+            ));
+        }
+        Ok((dir, manifest))
+    }
 
-        Err(MeetingCaptureError::Session(format!(
-            "Session '{session_id}' not found"
-        )))
+    pub fn resolve_session_dir(&self, session_id: &str) -> Result<PathBuf> {
+        self.load_session_with_dir(session_id).map(|(dir, _)| dir)
     }
 
     /// Permanently deletes an inactive historical session directory from `sessions/`.
@@ -604,20 +560,32 @@ impl SessionManager {
             ));
         }
 
-        let session_dir = self.resolve_session_dir(session_id)?;
-        self.delete_resolved_session_dir(&session_dir, false)
+        let session_dir = self.unique_session_dir(session_id)?;
+        self.delete_resolved_session_dir(&session_dir, session_id, false)
     }
 
-    fn delete_resolved_session_dir(&self, session_dir: &Path, require_empty: bool) -> Result<()> {
+    fn check_session_location(&self, session_dir: &Path) -> Result<PathBuf> {
         let root_canon = std::fs::canonicalize(self.sessions_dir())?;
         let dir_canon = std::fs::canonicalize(session_dir)?;
-        if !dir_canon.starts_with(&root_canon) || dir_canon == root_canon {
+        if dir_canon.parent() != Some(root_canon.as_path())
+            || !std::fs::symlink_metadata(session_dir)?.is_dir()
+        {
             return Err(MeetingCaptureError::Session(format!(
                 "Refusing to delete path outside sessions root: {}",
                 session_dir.display()
             )));
         }
 
+        Ok(dir_canon)
+    }
+
+    fn delete_resolved_session_dir(
+        &self,
+        session_dir: &Path,
+        expected_id: &str,
+        require_empty: bool,
+    ) -> Result<()> {
+        let dir_canon = self.check_session_location(session_dir)?;
         if let Some(active) = &self.active_session
             && let Ok(active_canon) = std::fs::canonicalize(&active.session_dir)
             && active_canon == dir_canon
@@ -629,6 +597,11 @@ impl SessionManager {
 
         // Re-read at commit time. A missing manifest is never proof of an empty session.
         let manifest = read_manifest(&dir_canon.join(SESSION_MANIFEST_FILE), &dir_canon)?;
+        if manifest.session_id != expected_id {
+            return Err(MeetingCaptureError::Session(
+                "Meeting changed before deletion".into(),
+            ));
+        }
         if manifest.status == SessionLifecycleStatus::Active {
             return Err(MeetingCaptureError::Session(
                 "Cannot delete an active session; stop capture or recover it first".into(),
@@ -639,18 +612,7 @@ impl SessionManager {
                 "Session is no longer empty".into(),
             ));
         }
-        if manifest.slides.is_empty()
-            && manifest.audio.is_none()
-            && !is_empty_session_dir(&dir_canon)?
-        {
-            return Err(MeetingCaptureError::Session(format!(
-                "Unlisted files found. Check this folder before deleting it: {}",
-                dir_canon.display()
-            )));
-        }
-
-        remove_session_dir_safely_with_retry(&dir_canon)?;
-        Ok(())
+        removal::remove_owned_session(&dir_canon, &manifest)
     }
 
     /// Only delete empty, inactive sessions after checking both metadata and directory contents.
@@ -662,11 +624,13 @@ impl SessionManager {
             .and_then(|a| std::fs::canonicalize(&a.session_dir).ok());
         let root = self.sessions_dir();
         let summaries = self.list_sessions()?;
+        let dirs = SessionDirectories::from_list(&summaries);
         let mut removed = 0usize;
-        for summary in summaries {
+        for summary in &summaries {
             if summary.slide_count != 0
                 || summary.audio_duration_ms > 0
                 || summary.status == SessionLifecycleStatus::Active
+                || !dirs.is_unique(&summary.session_id)
             {
                 continue;
             }
@@ -683,75 +647,14 @@ impl SessionManager {
             {
                 continue;
             }
-            if self.delete_resolved_session_dir(&exact_dir, true).is_ok() {
+            if self
+                .delete_resolved_session_dir(&exact_dir, &summary.session_id, true)
+                .is_ok()
+            {
                 removed += 1;
             }
         }
         Ok(removed)
-    }
-
-    pub fn recover_unclean_sessions(&self) -> Result<Vec<SessionSummary>> {
-        let root = self.sessions_dir();
-        if !root.exists() {
-            return Ok(Vec::new());
-        }
-        let active_dir_canon = self
-            .active_session
-            .as_ref()
-            .and_then(|a| std::fs::canonicalize(&a.session_dir).ok());
-
-        let mut recovered = Vec::new();
-        for entry in std::fs::read_dir(&root)? {
-            let entry = entry?;
-            let session_dir = entry.path();
-            if !session_dir.is_dir() {
-                continue;
-            }
-            if let (Some(active_canon), Ok(cand_canon)) =
-                (&active_dir_canon, std::fs::canonicalize(&session_dir))
-                && *active_canon == cand_canon
-            {
-                continue;
-            }
-            let manifest_path = session_dir.join(SESSION_MANIFEST_FILE);
-            if !manifest_path.exists() {
-                continue;
-            }
-
-            let manifest = match read_manifest(&manifest_path, &session_dir) {
-                Ok(m) => m,
-                Err(err) => {
-                    tracing::warn!(
-                        path = %manifest_path.display(),
-                        error = %err,
-                        "Skipping corrupt session.json during unclean recovery"
-                    );
-                    continue;
-                }
-            };
-
-            if manifest.status != SessionLifecycleStatus::Active {
-                continue;
-            }
-
-            match self.recover_single_unclean_session(&session_dir, &manifest_path, manifest) {
-                Ok(summary) => recovered.push(summary),
-                Err(err) => {
-                    tracing::warn!(
-                        path = %session_dir.display(),
-                        error = %err,
-                        "Failed to recover unclean session directory; skipping"
-                    );
-                }
-            }
-        }
-
-        recovered.sort_by(|a, b| {
-            b.start_time_utc
-                .cmp(&a.start_time_utc)
-                .then_with(|| b.dir_name.cmp(&a.dir_name))
-        });
-        Ok(recovered)
     }
 
     fn recover_single_unclean_session(
@@ -760,6 +663,8 @@ impl SessionManager {
         manifest_path: &Path,
         mut manifest: SessionManifest,
     ) -> Result<SessionSummary> {
+        self.check_session_location(session_dir)?;
+        removal::check_asset_dirs(session_dir)?;
         let slides_dir = session_dir.join(SLIDES_SUBDIR);
         let thumbs_dir = session_dir.join(THUMBNAILS_SUBDIR);
         std::fs::create_dir_all(&slides_dir)?;
@@ -846,14 +751,9 @@ impl SessionManager {
                 && fname_lower.ends_with(".png")
                 && !known_slide_files_lower.contains(&fname_lower)
             {
-                // Slides with index < orig_next_slide_index that are absent from manifest.slides
-                // were previously deleted by the user (unlink may have failed on a lock/crash).
-                // Clean them up instead of resurrecting deleted slides.
-                if let Some(parsed_idx) = parse_slide_index(fname)
-                    && parsed_idx > 0
-                    && parsed_idx < orig_next_slide_index
-                {
-                    remove_file_best_effort_with_retry(&s_path);
+                // A previously deleted image may remain after a lock/crash.
+                // Leave untracked names and older slots alone on disk.
+                if parse_slide_index(fname).is_none_or(|idx| idx < orig_next_slide_index) {
                     continue;
                 }
                 orphan_names.push(fname.to_string());
@@ -1110,12 +1010,23 @@ fn normalize_child_png_name(raw: &str, fallback: &str) -> String {
 
 fn read_manifest(manifest_path: &Path, session_dir: &Path) -> Result<SessionManifest> {
     let bytes = read_bytes_with_retry(manifest_path)?;
+    let canonical = std::fs::canonicalize(session_dir).ok();
+    parse_manifest(
+        &bytes,
+        manifest_path,
+        canonical.as_deref().unwrap_or(session_dir),
+    )
+}
+
+fn parse_manifest(
+    bytes: &[u8],
+    manifest_path: &Path,
+    session_dir: &Path,
+) -> Result<SessionManifest> {
     // Tolerate UTF-8 BOM written by Windows editors/PowerShell.
-    let json_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let json_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let mut manifest: SessionManifest = serde_json::from_slice(json_bytes)?;
-    let canonical_dir = std::fs::canonicalize(session_dir).ok();
-    let dir_for_name = canonical_dir.as_deref().unwrap_or(session_dir);
-    if let Some(name) = dir_for_name
+    if let Some(name) = session_dir
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
@@ -1256,62 +1167,16 @@ fn cleanup_tmp_files(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// An interrupted save may leave original images not yet listed in session.json.
-fn is_empty_session_dir(dir: &Path) -> Result<bool> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        match entry.file_name().to_str() {
-            Some(SESSION_MANIFEST_FILE) if kind.is_file() => {}
-            Some(SLIDES_SUBDIR | THUMBNAILS_SUBDIR) if kind.is_dir() => {
-                if std::fs::read_dir(entry.path())?
-                    .next()
-                    .transpose()?
-                    .is_some()
-                {
-                    return Ok(false);
-                }
-            }
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
-}
-
-fn remove_session_dir_safely_with_retry(dir: &Path) -> Result<()> {
-    const BACKOFF_MS: [u64; 5] = [15, 30, 60, 120, 200];
-
-    // Remove asset subdirectories first so a transient lock on a slide PNG never deletes
-    // `session.json` first and leaves an unindexed zombie folder behind.
-    for sub in [SLIDES_SUBDIR, THUMBNAILS_SUBDIR] {
-        let sub_path = dir.join(sub);
-        if sub_path.exists() {
-            remove_dir_all_with_retry(&sub_path, &BACKOFF_MS)?;
-        }
-    }
-    remove_dir_all_with_retry(dir, &BACKOFF_MS)?;
-    Ok(())
-}
-
-fn remove_dir_all_with_retry(path: &Path, backoff_ms: &[u64]) -> Result<()> {
-    let mut attempt = 0usize;
-    loop {
-        match std::fs::remove_dir_all(path) {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) if is_transient_windows_lock_error(&err) && attempt < backoff_ms.len() => {
-                std::thread::sleep(std::time::Duration::from_millis(backoff_ms[attempt]));
-                attempt += 1;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-}
-
 fn parse_slide_index(filename: &str) -> Option<u32> {
     let lower = filename.to_ascii_lowercase();
     let stem = lower.strip_prefix("slide_")?.strip_suffix(".png")?;
-    stem.parse::<u32>().ok()
+    // disambiguate_unique_png_name appends _2, _3, ... on a collision.
+    let number = match stem.split_once('_') {
+        None => stem,
+        Some((index, suffix)) if index.len() >= 4 && suffix.parse::<u32>().ok()? >= 2 => index,
+        _ => return None,
+    };
+    number.parse::<u32>().ok()
 }
 
 #[cfg(test)]
@@ -1372,6 +1237,187 @@ mod tests {
             audio_offset_ms: None,
             reappearances: Vec::new(),
         }
+    }
+
+    #[test]
+    fn swapped_directories_use_manifest_identity_for_read_export_and_deletion() {
+        let root = unique_temp_dir("swapped");
+        let mut mgr = SessionManager::new(&root);
+        let mut save = |name| {
+            let session = mgr
+                .create_session(name, AppKind::Unknown, NormalizedRoi::full())
+                .unwrap();
+            mgr.append_slide(make_record(1, 1), &make_frame(12, 9, 7))
+                .unwrap();
+            mgr.complete_active_session().unwrap();
+            session
+        };
+        let a = save("Alpha");
+        let b = save("Beta");
+        let scratch = mgr.sessions_dir().join("swap");
+        std::fs::rename(&a.session_dir, &scratch).unwrap();
+        std::fs::rename(&b.session_dir, &a.session_dir).unwrap();
+        std::fs::rename(&scratch, &b.session_dir).unwrap();
+        let (dir, selected) = mgr.load_session_with_dir(a.session_id()).unwrap();
+        assert_eq!(selected.meeting_name, "Alpha");
+        assert_eq!(dir, b.session_dir);
+        mgr.delete_slides(a.session_id(), &[1]).unwrap();
+        assert!(a.slides_dir.join("slide_0001.png").exists());
+        assert!(!b.slides_dir.join("slide_0001.png").exists());
+        mgr.delete_session(a.session_id()).unwrap();
+        assert!(mgr.delete_session(a.session_id()).is_err());
+        assert_eq!(mgr.load_session(b.session_id()).unwrap().slides.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn whole_session_delete_leaves_unlisted_material_and_all_originals_intact() {
+        let root = unique_temp_dir("extra");
+        let mut mgr = SessionManager::new(&root);
+        let session = mgr
+            .create_session("backup", AppKind::Unknown, NormalizedRoi::full())
+            .unwrap();
+        mgr.append_slide(make_record(1, 1), &make_frame(12, 9, 7))
+            .unwrap();
+        mgr.complete_active_session().unwrap();
+        for name in [
+            "notes.txt",
+            "slides/personal.png",
+            "thumbnails/unknown.png",
+            "recording.wav",
+        ] {
+            let extra = session.session_dir.join(name);
+            std::fs::write(&extra, b"not a capture").unwrap();
+            assert!(mgr.delete_session(session.session_id()).is_err(), "{name}");
+            assert_eq!(std::fs::read(&extra).unwrap(), b"not a capture");
+            assert!(session.slides_dir.join("slide_0001.png").exists());
+            assert!(session.manifest_path.exists());
+            std::fs::remove_file(extra).unwrap();
+        }
+        mgr.delete_session(session.session_id()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_asset_does_not_commit_a_delete_or_partially_remove_a_session() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = unique_temp_dir("lock-delete");
+        let mut mgr = SessionManager::new(&root);
+        let session = mgr
+            .create_session("locked", AppKind::Unknown, NormalizedRoi::full())
+            .unwrap();
+        for i in 1..=2 {
+            mgr.append_slide(make_record(i, i as u32), &make_frame(12, 9, i as u8))
+                .unwrap();
+        }
+        mgr.complete_active_session().unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(session.thumbnails_dir.join("thumb_0002.png"))
+            .unwrap();
+        assert!(mgr.delete_session(session.session_id()).is_err());
+        assert!(session.slides_dir.join("slide_0001.png").exists());
+        assert!(mgr.delete_slides(session.session_id(), &[1, 2]).is_err());
+        assert_eq!(
+            mgr.load_session(session.session_id()).unwrap().slides.len(),
+            2
+        );
+        drop(held);
+        assert_eq!(
+            mgr.delete_slides(session.session_id(), &[1, 2]).unwrap(),
+            [1, 2]
+        );
+        mgr.delete_session(session.session_id()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_distinguishes_deleted_collision_suffix_from_a_new_orphan() {
+        let root = unique_temp_dir("collision-recovery");
+        let mut mgr = SessionManager::new(&root);
+        let session = mgr
+            .create_session("collision", AppKind::Unknown, NormalizedRoi::full())
+            .unwrap();
+        let frame = make_frame(12, 9, 7);
+        mgr.append_slide(make_record(1, 1), &frame).unwrap();
+        mgr.delete_slides(session.session_id(), &[1]).unwrap();
+        drop(mgr);
+        for name in ["slide_0001_2.png", "slide_0002_2.png"] {
+            encode_png_atomic(&session.slides_dir.join(name), &frame).unwrap();
+        }
+        let mgr = SessionManager::new(&root);
+        mgr.recover_unclean_sessions().unwrap();
+        let recovered = mgr.load_session(session.session_id()).unwrap();
+        assert_eq!(recovered.slides.len(), 1);
+        assert_eq!(recovered.slides[0].filename, "slide_0002_2.png");
+        assert_eq!(recovered.slides[0].index, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cached_list_rechecks_bytes_and_recovery_skips_owned_session() {
+        let dir = unique_temp_dir("catalog");
+        let mut manager = SessionManager::new(&dir);
+        let active = manager
+            .create_session("AAA", AppKind::Unknown, NormalizedRoi::full())
+            .unwrap();
+        assert_eq!(manager.list_sessions().unwrap()[0].meeting_name, "AAA");
+        assert!(manager.recover_unclean_sessions().unwrap().is_empty());
+        let mut manifest = active.manifest.clone();
+        manifest.meeting_name = "BBB".into();
+        write_json_atomic(&active.manifest_path, &manifest).unwrap();
+        assert_eq!(manager.list_sessions().unwrap()[0].meeting_name, "BBB");
+        let reopened = SessionManager::new(&dir);
+        assert_eq!(
+            reopened.list_sessions().unwrap()[0].status,
+            SessionLifecycleStatus::Active
+        );
+        let summary = reopened.recover_and_list_sessions().unwrap().pop().unwrap();
+        assert_eq!(summary.status, SessionLifecycleStatus::RecoveredUnclean);
+        assert_eq!(reopened.list_sessions().unwrap(), vec![summary]);
+        assert!(reopened.recover_unclean_sessions().unwrap().is_empty());
+        std::fs::write(&active.manifest_path, b"broken").unwrap();
+        assert!(reopened.list_sessions().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn append_index_tracks_only_committed_slides_across_retry_delete_and_restart() {
+        let dir = unique_temp_dir("index");
+        let mut mgr = SessionManager::new(&dir);
+        let active = mgr
+            .create_session("index", AppKind::Unknown, NormalizedRoi::full())
+            .unwrap();
+        let frame = make_frame(16, 9, 22);
+        // Force the manifest rename to fail after both PNGs have been saved.
+        std::fs::remove_file(&active.manifest_path).unwrap();
+        std::fs::create_dir(&active.manifest_path).unwrap();
+        assert!(mgr.append_slide(make_record(3, 42), &frame).is_err());
+        assert_eq!(mgr.active_session().unwrap().manifest.next_slide_index, 1);
+        std::fs::remove_dir(&active.manifest_path).unwrap();
+        mgr.append_slide(make_record(3, 42), &frame).unwrap();
+        mgr.append_slide(make_record(4, 0), &frame).unwrap();
+        assert!(mgr.append_slide(make_record(4, 44), &frame).is_err());
+        mgr.delete_slides(active.session_id(), &[3]).unwrap();
+        mgr.record_reappearance(
+            4,
+            ReappearanceEvent {
+                timestamp_utc: "later".into(),
+                mono_ms: 9876,
+            },
+        )
+        .unwrap();
+        let loaded = mgr.load_session(active.session_id()).unwrap();
+        assert_eq!(loaded.slides[0].index, 43);
+        assert_eq!(loaded.slides[0].reappearances.len(), 1);
+        mgr.complete_active_session().unwrap();
+        mgr.create_session("other", AppKind::Unknown, NormalizedRoi::full())
+            .unwrap();
+        mgr.append_slide(make_record(4, 0), &frame).unwrap();
+        assert_eq!(mgr.active_session().unwrap().manifest.slides[0].index, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

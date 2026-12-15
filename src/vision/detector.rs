@@ -357,6 +357,22 @@ impl SlideDetector {
         }
     }
 
+    /// Once the candidate owns valid high-res pixels the readback rollback
+    /// snapshot (possibly an entire previous 4K page) is no longer needed.
+    pub(crate) fn finish_readback(&mut self) {
+        self.last_committed_snapshot = None;
+    }
+
+    /// A failed durable write must not suppress the next matching frame. Leave
+    /// any newer transition and its buffered high-resolution pixels intact.
+    pub(crate) fn forget_unsaved_reference(&mut self) {
+        self.confirmed_reference = None;
+        self.confirmed_reference_full_low_res = None;
+        self.confirmed_reference_high_res = None;
+        self.confirmed_reference_phash = 0;
+        self.last_committed_snapshot = None;
+    }
+
     pub fn confirmed_reference(&self) -> Option<&GrayFrame> {
         self.confirmed_reference.as_ref()
     }
@@ -492,7 +508,11 @@ impl SlideDetector {
         self.last_frame_roi_source = roi_source;
         let now_ms = frame.mono_ms;
         let full_low_res = frame.to_gray_frame();
-        let cur_phash = compute_phash(roi_gray.as_view());
+        let cur_phash = if self.prev_frame.as_ref() == Some(&roi_gray) {
+            self.prev_frame_phash
+        } else {
+            compute_phash(roi_gray.as_view())
+        };
 
         // 3. First non-black frame establishing the initial slide candidate & reference.
         if self.confirmed_reference.is_none() {

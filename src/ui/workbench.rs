@@ -3,11 +3,13 @@
 mod actions;
 mod audio_controls;
 mod bar_controls;
+mod clipboard;
 mod components;
 mod events;
 mod gallery;
 mod library;
 mod lightbox;
+mod loader;
 mod preview;
 mod settings;
 mod shell;
@@ -20,8 +22,8 @@ use crate::app::{AppOrchestrator, SystemEvent};
 use crate::config::types::{
     AppConfig, AudioMode, BindingMode, CaptureMode, CaptureStatus, CustomProcessRule, GpuBackend,
     ImageQuality, ImageResolution, Language, MeetingCaptureError, NormalizedRoi, PdfLayoutMode,
-    PixelFormat, Result, RoiSource, SessionLifecycleStatus, SessionSummary, SlideRecord, UiCommand,
-    UiEvent, UiTheme, VisionThresholds, WgcCapabilities, WindowIdentity,
+    Result, RoiSource, SessionLifecycleStatus, SessionSummary, SlideRecord, UiCommand, UiEvent,
+    UiTheme, VisionThresholds, WgcCapabilities, WindowIdentity,
 };
 use crate::i18n::{
     active_gpu_label, app_kind_label, binding_mode_label, capture_mode_label,
@@ -38,10 +40,10 @@ use crate::ui::host::SystemPowerEvent;
 use crate::ui::roi_overlay::RoiOverlayEvent;
 use crate::ui::tray::TrayMenuAction;
 use crate::ui::win32_util::{
-    copy_frame_to_clipboard_cf_dib, find_current_process_main_window_hwnd, open_path_in_shell,
-    pick_folder_dialog, post_close_to_current_process_main_windows, post_quit_message,
-    restore_window_if_minimized, reveal_path_in_explorer, save_pdf_dialog_localized,
-    set_current_process_dark_titlebar, show_and_focus_current_process_main_windows,
+    find_current_process_main_window_hwnd, open_path_in_shell, pick_folder_dialog,
+    post_close_to_current_process_main_windows, post_quit_message, restore_window_if_minimized,
+    reveal_path_in_explorer, save_pdf_dialog_localized, set_current_process_dark_titlebar,
+    show_and_focus_current_process_main_windows,
 };
 use crate::window::WindowLifecycleEvent;
 use components::*;
@@ -91,6 +93,12 @@ struct DeferredPdfExport {
     session_ids: Vec<String>,
     slide_ids: Option<Vec<u64>>,
     layout: PdfLayoutMode,
+}
+
+enum TrayExport {
+    Idle,
+    Requested,
+    Waiting(Receiver<Result<Option<String>>>),
 }
 
 #[derive(Debug, Clone)]
@@ -269,16 +277,16 @@ struct SharedState {
     preview_slide_id: Option<u64>,
     preview: Preview,
     a4_fit: bool,
-    thumb_byte_cache: ThumbnailCache,
+    library: library::Library,
     thumb_textures: BoundedThumbTextures,
 
     recent_session_id: Option<String>,
     recent_session_dir: Option<PathBuf>,
     recent_slides: Vec<SlideRecord>,
 
-    pending_tray_export_pdf: bool,
+    tray_export: TrayExport,
     modal_dialog_open: bool,
-    export_done_prompt: Option<ExportDonePrompt>,
+    export_feedback: VecDeque<std::result::Result<ExportDonePrompt, String>>,
     lightbox: LightboxState,
     toast: Option<ToastMessage>,
 }
@@ -492,6 +500,7 @@ impl SharedState {
 
 struct MeetingCaptureWorkbenchApp {
     state: Rc<RefCell<SharedState>>,
+    clipboard: clipboard::ClipboardCopy,
     logo_texture: TextureHandle,
     applied_theme: Option<(UiTheme, bool)>,
 }
@@ -525,7 +534,6 @@ impl MeetingCaptureWorkbenchApp {
             egui_ctx: ctx.clone(),
             bridge: None,
             draft_config: config.clone(),
-            thumb_byte_cache: ThumbnailCache::new(config.thumbnail_cache_bytes),
             config: config.clone(),
             settings_dirty: false,
             show_advanced_thresholds: false,
@@ -574,19 +582,21 @@ impl MeetingCaptureWorkbenchApp {
             preview_slide_id: None,
             preview: Preview::new(ctx.clone())?,
             a4_fit: false,
-            thumb_textures: BoundedThumbTextures::new(),
+            library: library::Library::new(ctx.clone())?,
+            thumb_textures: BoundedThumbTextures::new(ctx.clone(), config.thumbnail_cache_bytes)?,
             recent_session_id: None,
             recent_session_dir: None,
             recent_slides: Vec::new(),
-            pending_tray_export_pdf: false,
+            tray_export: TrayExport::Idle,
             modal_dialog_open: false,
-            export_done_prompt: None,
+            export_feedback: VecDeque::new(),
             lightbox: LightboxState::default(),
             toast: None,
         }));
 
         Ok(Self {
             state,
+            clipboard: clipboard::ClipboardCopy::new(ctx.clone())?,
             logo_texture,
             applied_theme: None,
         })
@@ -676,6 +686,7 @@ impl eframe::App for MeetingCaptureWorkbenchApp {
         let _ = drain_bridge_and_orchestrator(&self.state);
         {
             let mut st = self.state.borrow_mut();
+            st.finish_session_load();
             if st.quit_requested {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
                 return;
@@ -731,6 +742,7 @@ impl eframe::App for MeetingCaptureWorkbenchApp {
 
         {
             let mut st = self.state.borrow_mut();
+            st.thumb_textures.finish_frame();
             if st.active_tab != WorkbenchTab::Gallery && !st.lightbox.open {
                 st.stop_playback();
             }

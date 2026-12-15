@@ -438,25 +438,7 @@ pub(crate) fn is_bgra_bytes_zero_black(data: &[u8]) -> bool {
     true
 }
 
-/// Computes target `(dst_w, dst_h)` keeping aspect ratio so `max(dst_w, dst_h) <= max_side`.
-pub(crate) fn compute_downscaled_dims(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
-    let w = src_w.max(1);
-    let h = src_h.max(1);
-    if max_side == 0 || w.max(h) <= max_side {
-        return (w, h);
-    }
-    if w >= h {
-        let dst_w = max_side;
-        let dst_h = ((h as u64 * max_side as u64 + (w as u64 / 2)) / w as u64)
-            .clamp(1, max_side as u64) as u32;
-        (dst_w, dst_h)
-    } else {
-        let dst_h = max_side;
-        let dst_w = ((w as u64 * max_side as u64 + (h as u64 / 2)) / h as u64)
-            .clamp(1, max_side as u64) as u32;
-        (dst_w, dst_h)
-    }
-}
+pub(crate) use crate::vision::types::compute_downscaled_dims;
 
 /// Converts tightly-packed BGRA8 pixels (already cropped to ROI) into a `LowResFrame`
 /// using integer box-filter downscaling (`<= max_side`).

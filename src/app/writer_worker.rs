@@ -1,10 +1,11 @@
-use crate::app::types::{AnalysisControlCmd, SaveSlideTask, WorkerContext};
+use crate::app::types::{AnalysisControlCmd, RECENT_SLIDE_LIMIT, SaveSlideTask, WorkerContext};
 use crate::audio::{Recorder, RecordingEvent};
 use crate::capture::monotonic_ms;
 use crate::config::types::{
-    ImageQuality, ImageResolution, MeetingCaptureError, Result, SessionSummary, UiEvent,
+    ImageQuality, ImageResolution, MeetingCaptureError, Result, SessionSummary, SlideRecord,
+    UiEvent,
 };
-use crate::session::{AudioTrack, SessionManager};
+use crate::session::{AudioTrack, SessionDirectories, SessionManager};
 use crate::{AudioMode, Language};
 use crossbeam_channel::{Receiver, Sender};
 use std::path::PathBuf;
@@ -25,8 +26,8 @@ pub fn spawn_writer_thread(
                 sessions: SessionManager::new(data_dir),
                 analysis: analysis_ctrl_tx,
                 generation: None,
+                recent_session: None,
                 recording: None,
-                summaries: None,
                 resolution: initial_resolution,
                 quality: initial_quality,
             };
@@ -52,8 +53,9 @@ struct SessionWriter {
     sessions: SessionManager,
     analysis: Sender<AnalysisControlCmd>,
     generation: Option<u64>,
+    // The workbench keeps this session's recent strip after capture stops.
+    recent_session: Option<String>,
     recording: Option<Recorder>,
-    summaries: Option<Vec<SessionSummary>>,
     resolution: ImageResolution,
     quality: ImageQuality,
 }
@@ -73,27 +75,30 @@ impl SessionWriter {
     }
 
     fn refresh(&mut self) -> Result<()> {
-        self.summaries = None;
         let summaries = self.sessions.list_sessions()?;
-        self.summaries = Some(summaries.clone());
         self.emit(UiEvent::SessionsUpdated(summaries));
         Ok(())
     }
 
-    fn update_active_summary(&mut self) -> Result<()> {
-        let (Some(active), Some(list)) = (self.sessions.active_session(), self.summaries.as_mut())
-        else {
-            return self.refresh();
-        };
-        let summary = active.manifest.to_summary();
-        if let Some(existing) = list.iter_mut().find(|s| s.session_id == summary.session_id) {
-            *existing = summary;
+    fn recent_snapshot(&self, sessions: &[SessionSummary]) -> Option<(String, Vec<SlideRecord>)> {
+        let id = self.recent_session.as_ref()?;
+        let dir = SessionDirectories::from_list(sessions).unique(id).ok()?;
+        let saved;
+        let manifest = if let Some(active) = self.sessions.active_session() {
+            &active.manifest
         } else {
-            list.insert(0, summary);
-        }
-        let event = UiEvent::SessionsUpdated(list.clone());
-        self.emit(event);
-        Ok(())
+            // A delete or stop may already be ahead of the rescan in the FIFO.
+            saved = self.sessions.load_listed_session(id, dir).ok()?.1;
+            &saved
+        };
+        let slides = manifest
+            .slides
+            .iter()
+            .rev()
+            .take(RECENT_SLIDE_LIMIT)
+            .cloned()
+            .collect();
+        Some((id.clone(), slides))
     }
 
     fn complete(&mut self) -> Result<()> {
@@ -163,18 +168,6 @@ impl SessionWriter {
         Ok(())
     }
 
-    fn remove_fingerprints(&self, generation: u64, slide_ids: Vec<u64>) {
-        if let Err(err) = self
-            .analysis
-            .try_send(AnalysisControlCmd::RemoveDedupSlides {
-                generation,
-                slide_ids,
-            })
-        {
-            tracing::warn!(error = %err, "Could not invalidate slide fingerprints");
-        }
-    }
-
     fn handle(&mut self, task: SaveSlideTask) -> Result<()> {
         match task {
             SaveSlideTask::CreateSession {
@@ -192,6 +185,7 @@ impl SessionWriter {
                 match created {
                     Ok(active) => {
                         self.generation = Some(generation);
+                        self.recent_session = Some(active.manifest.session_id.clone());
                         self.ctx.shared.emit_event_for_generation(
                             generation,
                             &self.ctx.ui_event_tx,
@@ -238,7 +232,9 @@ impl SessionWriter {
                     self.resolution,
                     self.quality,
                 ) {
-                    self.remove_fingerprints(generation, vec![slide_id]);
+                    self.ctx
+                        .shared
+                        .invalidate_slides(generation, vec![slide_id], true);
                     return Err(err);
                 }
                 self.ctx
@@ -251,7 +247,6 @@ impl SessionWriter {
                         session_id: active.manifest.session_id.clone(),
                         slide: slide.clone(),
                     });
-                    self.update_active_summary()?;
                 }
             }
             SaveSlideTask::RecordReappearance {
@@ -279,7 +274,9 @@ impl SessionWriter {
                     if self.sessions.active_session_id() == Some(&session_id)
                         && let Some(generation) = self.generation
                     {
-                        self.remove_fingerprints(generation, deleted.clone());
+                        self.ctx
+                            .shared
+                            .invalidate_slides(generation, deleted.clone(), false);
                     }
                     self.emit(UiEvent::SlidesDeleted {
                         session_id,
@@ -297,6 +294,30 @@ impl SessionWriter {
                 let count = self.sessions.clean_empty_sessions()?;
                 self.emit(UiEvent::EmptySessionsCleaned { count });
                 self.refresh()?;
+            }
+            SaveSlideTask::RecoverAndListSessions => {
+                let summaries = self.sessions.recover_and_list_sessions()?;
+                self.emit(UiEvent::SessionsUpdated(summaries));
+            }
+            SaveSlideTask::ReconcileGallery => {
+                let sessions = self.sessions.list_sessions()?;
+                let recent = self.recent_snapshot(&sessions);
+                self.emit(UiEvent::GalleryReconciled { sessions, recent });
+            }
+            SaveSlideTask::LatestExportable(reply) => {
+                let result = self.sessions.list_sessions().and_then(|list| {
+                    let Some(latest) = list.iter().find(|s| s.slide_count > 0) else {
+                        return Ok(None);
+                    };
+                    SessionDirectories::from_list(&list).unique(&latest.session_id)?;
+                    Ok(Some(latest.session_id.clone()))
+                });
+                let _ = reply.try_send(result);
+                self.ctx.shared.notify_ui();
+            }
+            SaveSlideTask::ResolveFolder { session_id, reply } => {
+                let _ = reply.try_send(self.sessions.folder_to_open(session_id.as_deref()));
+                self.ctx.shared.notify_ui();
             }
             SaveSlideTask::RefreshSessions => self.refresh()?,
             SaveSlideTask::ExportCheckpoint(ack) => {

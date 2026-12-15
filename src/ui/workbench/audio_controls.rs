@@ -177,6 +177,7 @@ pub(super) fn recording_only(ui: &mut egui::Ui, st: &mut SharedState, pal: &Pale
 
 pub(super) fn transport(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette) {
     let lang = st.lang();
+    let marker = st.preview_slide().and_then(|s| s.audio_offset_ms);
     let Some(player) = &mut st.player else { return };
     if st.recording_mode != AudioMode::Off {
         ui.label(regular(
@@ -190,11 +191,6 @@ pub(super) fn transport(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette) 
         ));
         return;
     }
-    let marker = st
-        .displayed_slides
-        .iter()
-        .find(|s| Some(s.slide_id) == st.preview_slide_id)
-        .and_then(|s| s.audio_offset_ms);
     let changed = st.cued_slide != st.preview_slide_id;
     st.cued_slide = st.preview_slide_id;
     let mut picked = None;
@@ -243,7 +239,7 @@ pub(super) fn transport(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette) 
                         }
                     }
                     ui.label(regular(time, 11.5, pal.secondary));
-                    picked = scrubber(ui, pal, player, &st.displayed_slides, marker, lang)?;
+                    picked = scrubber(ui, pal, player, &st.library.markers, marker, lang)?;
                     Ok(())
                 },
             )
@@ -269,11 +265,72 @@ pub(super) fn transport(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette) 
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Marker {
+    ms: u64,
+    slide_id: u64,
+    index: u32,
+    order: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Markers(Vec<Marker>);
+
+impl Markers {
+    pub(super) fn new(slides: &[SlideRecord]) -> Self {
+        let mut markers: Vec<_> = slides
+            .iter()
+            .enumerate()
+            .filter_map(|(order, s)| {
+                Some(Marker {
+                    ms: s.audio_offset_ms?,
+                    slide_id: s.slide_id,
+                    index: s.index,
+                    order,
+                })
+            })
+            .collect();
+        markers.sort_by_key(|m| m.ms);
+        // Stable ordering keeps the first displayed page for simultaneous cues.
+        markers.dedup_by_key(|m| m.ms);
+        Self(markers)
+    }
+
+    fn nearest(&self, x: f32, at: impl Fn(u64) -> f32) -> Option<Marker> {
+        let split = self.0.partition_point(|m| at(m.ms) < x);
+        self.0[split.saturating_sub(1)..(split + 1).min(self.0.len())]
+            .iter()
+            .copied()
+            .map(|m| ((at(m.ms) - x).abs(), m))
+            .filter(|(dx, _)| *dx <= 5.)
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.order.cmp(&b.1.order)))
+            .map(|(_, m)| m)
+    }
+
+    fn ticks(&self, at: impl Fn(u64) -> f32, ppp: f32, mut draw: impl FnMut(f32)) {
+        // Paint at most one line per physical pixel. All cues remain seekable.
+        let mut rest = &self.0[..];
+        while let Some((marker, tail)) = rest.split_first() {
+            let x = at(marker.ms);
+            draw(x);
+            let pixel = (x * ppp).round();
+            rest = if tail
+                .first()
+                .is_some_and(|m| (at(m.ms) * ppp).round() == pixel)
+            {
+                &tail[tail.partition_point(|m| (at(m.ms) * ppp).round() == pixel)..]
+            } else {
+                tail
+            };
+        }
+    }
+}
+
 fn scrubber(
     ui: &mut egui::Ui,
     pal: &Palette,
     player: &mut Player,
-    slides: &[SlideRecord],
+    markers: &Markers,
     selected: Option<u64>,
     lang: Language,
 ) -> std::io::Result<Option<u64>> {
@@ -289,18 +346,9 @@ fn scrubber(
     let pointer = resp.interact_pointer_pos().or_else(|| resp.hover_pos());
     let near = pointer
         .filter(|_| !resp.dragged() && !resp.drag_stopped())
-        .and_then(|point| {
-            slides
-                .iter()
-                .filter_map(|slide| {
-                    let ms = slide.audio_offset_ms?;
-                    let dx = (at(ms) - point.x).abs();
-                    (dx <= 5.).then_some((dx, slide, ms))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-        });
+        .and_then(|point| markers.nearest(point.x, at));
     let seek_ms = near
-        .map(|(_, _, ms)| ms)
+        .map(|m| m.ms)
         .or_else(|| pointer.map(|point| to_ms(point.x)));
     let p = ui.painter();
     p.rect_filled(bar, 2, pal.divider);
@@ -314,17 +362,18 @@ fn scrubber(
         2,
         pal.accent,
     );
-    for ms in slides.iter().filter_map(|s| s.audio_offset_ms) {
-        let color = if Some(ms) == selected || near.is_some_and(|(_, _, m)| m == ms) {
-            pal.accent
-        } else {
-            pal.muted
-        };
+    let tick = |x, color| {
         p.vline(
-            at(ms),
+            x,
             bar.center().y - 5.0..=bar.center().y + 5.0,
             Stroke::new(1.0_f32, color),
-        );
+        )
+    };
+    markers.ticks(at, ui.ctx().pixels_per_point(), |x| {
+        tick(x, pal.muted);
+    });
+    for ms in [selected, near.map(|m| m.ms)].into_iter().flatten() {
+        tick(at(ms), pal.accent);
     }
     p.circle_filled(Pos2::new(pos, bar.center().y), 5., pal.accent);
     let mut picked = None;
@@ -332,14 +381,14 @@ fn scrubber(
         && let Some(ms) = seek_ms
     {
         player.seek(ms)?;
-        picked = near.map(|(_, slide, _)| slide.slide_id);
+        picked = near.map(|slide| slide.slide_id);
         ui.ctx().request_repaint();
     }
     if let Some(ms) = seek_ms {
         let time = format_time(ms);
         let text = match (near, lang) {
-            (Some((_, slide, _)), Language::ZhCn) => format!("第 {} 页 · {time}", slide.index),
-            (Some((_, slide, _)), Language::EnUs) => format!("Slide {} · {time}", slide.index),
+            (Some(slide), Language::ZhCn) => format!("第 {} 页 · {time}", slide.index),
+            (Some(slide), Language::EnUs) => format!("Slide {} · {time}", slide.index),
             _ => time,
         };
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -358,6 +407,7 @@ fn click_snaps_to_the_nearest_slide_but_dragging_seeks_freely() {
         audio_offset_ms: Some(ms),
         ..Default::default()
     });
+    let markers = Markers::new(&slides);
     let mut run = |events: Vec<egui::Event>| {
         let mut picked = None;
         let input = egui::RawInput {
@@ -370,7 +420,7 @@ fn click_snaps_to_the_nearest_slide_but_dragging_seeks_freely() {
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
                     picked =
-                        scrubber(ui, &pal, &mut player, &slides, None, Language::ZhCn).unwrap();
+                        scrubber(ui, &pal, &mut player, &markers, None, Language::ZhCn).unwrap();
                 });
         });
         (picked, player.position())
@@ -390,4 +440,30 @@ fn click_snaps_to_the_nearest_slide_but_dragging_seeks_freely() {
     assert_eq!(run(vec![button(206., false)]), (None, 50_250));
     run(vec![moved(5.), button(5., true)]);
     assert_eq!(run(vec![button(5., false)]), (None, 0));
+}
+
+#[test]
+fn dense_unsorted_audio_marks_keep_exact_targets_with_pixel_bounded_painting() {
+    let mut slides: Vec<_> = (0..12_000)
+        .rev()
+        .map(|i| SlideRecord {
+            slide_id: i,
+            audio_offset_ms: Some(i * 1_000),
+            ..Default::default()
+        })
+        .collect();
+    slides.push(SlideRecord {
+        slide_id: 42_000,
+        audio_offset_ms: Some(5000),
+        ..Default::default()
+    });
+    let markers = Markers::new(&slides);
+    let at = |ms| ms as f32 / 20_000.;
+    let mut painted = Vec::new();
+    markers.ticks(at, 1., |x| painted.push(x.round() as u32));
+    assert_eq!(painted, (0..=600).collect::<Vec<_>>());
+    for id in [0, 5, 1111, 11999] {
+        assert_eq!(markers.nearest(at(id * 1000), at).unwrap().slide_id, id);
+    }
+    assert!(markers.nearest(610., at).is_none());
 }

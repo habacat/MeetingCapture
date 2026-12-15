@@ -145,7 +145,7 @@ pub fn global_diff_metrics(
 
 fn global_diff_slices(a: &[u8], b: &[u8], pixel_diff_eps: u8) -> GlobalDiffMetrics {
     let n = a.len().min(b.len());
-    if n == 0 {
+    if n == 0 || a == b {
         return GlobalDiffMetrics {
             mad: 0.0,
             changed_area_ratio: 0.0,
@@ -387,7 +387,7 @@ pub fn grid_block_metrics(
     let mut changed_block_indices = Vec::new();
     let mut max_block_mad = 0.0_f32;
 
-    if !a.is_valid() || !b.is_valid() {
+    if !a.is_valid() || !b.is_valid() || (block_mad_threshold >= 0.0 && a == b) {
         return GridDiffMetrics {
             block_mads,
             block_mean_deltas,
@@ -454,21 +454,13 @@ pub fn grid_block_metrics(
 }
 
 #[inline]
-fn raw_pixel_luma(data: &[u8], offset: usize, format: PixelFormat) -> u8 {
-    match format {
-        PixelFormat::Bgra8 => {
-            let b = data[offset] as u32;
-            let g = data[offset + 1] as u32;
-            let r = data[offset + 2] as u32;
-            ((77 * r + 150 * g + 29 * b) >> 8) as u8
-        }
-        PixelFormat::Rgba8 => {
-            let r = data[offset] as u32;
-            let g = data[offset + 1] as u32;
-            let b = data[offset + 2] as u32;
-            ((77 * r + 150 * g + 29 * b) >> 8) as u8
-        }
-    }
+fn raw_pixel_luma(px: &[u8; 4], format: PixelFormat) -> u8 {
+    let [r, g, b, _] = *px;
+    let (r, b) = match format {
+        PixelFormat::Rgba8 => (r, b),
+        PixelFormat::Bgra8 => (b, r),
+    };
+    ((77 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as u8
 }
 
 /// Evaluates local detail difference in full-resolution `RawImageFrame` across `changed_blocks`
@@ -518,10 +510,6 @@ pub fn verify_high_res_detail(
 
     let w = a.width as usize;
     let h = a.height as usize;
-    let eps = pixel_diff_eps as u16;
-    let mut max_detail = 0.0_f32;
-    let mut verified_blocks = 0usize;
-
     // Scale cursor radius modestly on >2.5K/4K HiDPI captures so 200% DPI cursors remain ignored
     // while keeping 720p/1080p glyph sensitivity untouched.
     let hi_dpi_scale = ((w.max(h) as f32) / 2560.0).clamp(1.0, 2.0);
@@ -532,82 +520,18 @@ pub fn verify_high_res_detail(
     };
     let target_patch = ((32.0 * hi_dpi_scale).round() as usize).max(32);
 
-    let all_blocks;
-    let indices: &[usize] = if changed_blocks.is_empty() {
-        all_blocks = (0..GRID_BLOCKS).collect::<Vec<_>>();
-        &all_blocks
-    } else {
-        changed_blocks
-    };
-
-    for &idx in indices {
-        if idx >= GRID_BLOCKS {
-            continue;
-        }
-        let gx = idx % GRID_COLS;
-        let gy = idx / GRID_COLS;
-        let x0 = (gx * w) / GRID_COLS;
-        let x1 = (((gx + 1) * w) / GRID_COLS).max(x0 + 1).min(w);
-        let y0 = (gy * h) / GRID_ROWS;
-        let y1 = (((gy + 1) * h) / GRID_ROWS).max(y0 + 1).min(h);
-        let bw = x1 - x0;
-        let bh = y1 - y0;
-
-        // Extract block luma diffs and track bounding box of pixels exceeding pixel_diff_eps.
-        let mut block_diffs = vec![0_u16; bw * bh];
-        let mut changed_count = 0_u32;
-        let mut min_x = bw;
-        let mut max_x = 0usize;
-        let mut min_y = bh;
-        let mut max_y = 0usize;
-        let mut sum_block_diff: u64 = 0;
-
-        for dy in 0..bh {
-            let row_base = (y0 + dy) * w;
-            for dx in 0..bw {
-                let px_off = (row_base + x0 + dx) * 4;
-                let la = raw_pixel_luma(&a.data, px_off, a.format);
-                let lb = raw_pixel_luma(&b.data, px_off, b.format);
-                let diff = (la as i16 - lb as i16).unsigned_abs();
-                sum_block_diff += diff as u64;
-                if diff > eps {
-                    block_diffs[dy * bw + dx] = diff;
-                    changed_count += 1;
-                    min_x = min_x.min(dx);
-                    max_x = max_x.max(dx);
-                    min_y = min_y.min(dy);
-                    max_y = max_y.max(dy);
-                }
-            }
-        }
-
-        let detail = score_block_detail(
-            &block_diffs,
-            bw,
-            bh,
-            sum_block_diff,
-            changed_count,
-            min_x,
-            max_x,
-            min_y,
-            max_y,
-            effective_cursor_r,
-            target_patch,
-        );
-
-        if detail > max_detail {
-            max_detail = detail;
-        }
-        if detail > detail_threshold {
-            verified_blocks += 1;
-        }
-    }
-
-    HighResVerification {
-        max_block_detail_diff: max_detail,
-        verified_changed_blocks: verified_blocks,
-        has_substantive_change: verified_blocks > 0,
-    }
+    verify_blocks(
+        a.data.as_chunks::<4>().0,
+        b.data.as_chunks::<4>().0,
+        (w, h),
+        changed_blocks,
+        detail_threshold,
+        pixel_diff_eps,
+        effective_cursor_r,
+        target_patch,
+        a.format == b.format,
+        |pa, pb| raw_pixel_luma(pa, a.format).abs_diff(raw_pixel_luma(pb, b.format)),
+    )
 }
 
 /// Fallback detail verification operating on `GrayImageView` when high-res payloads are unavailable.
@@ -650,10 +574,6 @@ pub fn verify_gray_detail(
 
     let w = a_view.width as usize;
     let h = a_view.height as usize;
-    let eps = pixel_diff_eps as u16;
-    let mut max_detail = 0.0_f32;
-    let mut verified_blocks = 0usize;
-
     // Scale cursor radius and patch window proportionally to grayscale resolution.
     let max_dim = w.max(h);
     let (scaled_cursor_r, target_patch) = if max_dim <= 400 {
@@ -679,14 +599,44 @@ pub fn verify_gray_detail(
         (cursor_ignore_radius_px, 32usize)
     };
 
-    let all_blocks;
-    let indices: &[usize] = if changed_blocks.is_empty() {
-        all_blocks = (0..GRID_BLOCKS).collect::<Vec<_>>();
-        &all_blocks
+    verify_blocks(
+        a_view.luma,
+        b_view.luma,
+        (w, h),
+        changed_blocks,
+        detail_threshold,
+        pixel_diff_eps,
+        scaled_cursor_r,
+        target_patch,
+        true,
+        |a, b| a.abs_diff(*b),
+    )
+}
+
+/// Both image formats use the same grid, cursor suppression and patch score.
+/// Skip byte-identical rows only when the channel order also matches.
+#[allow(clippy::too_many_arguments)]
+fn verify_blocks<P: PartialEq>(
+    a: &[P],
+    b: &[P],
+    (w, h): (usize, usize),
+    changed_blocks: &[usize],
+    detail_threshold: f32,
+    eps: u8,
+    scaled_cursor_r: u32,
+    target_patch: usize,
+    same_format: bool,
+    difference: impl Fn(&P, &P) -> u8,
+) -> HighResVerification {
+    let mut max_detail = 0.0_f32;
+    let mut verified_blocks = 0usize;
+    let mut block_diffs = Vec::new();
+    let all_blocks = std::array::from_fn::<_, GRID_BLOCKS, _>(|i| i);
+    let indices = if changed_blocks.is_empty() {
+        &all_blocks[..]
     } else {
         changed_blocks
     };
-
     for &idx in indices {
         if idx >= GRID_BLOCKS {
             continue;
@@ -700,7 +650,6 @@ pub fn verify_gray_detail(
         let bw = x1 - x0;
         let bh = y1 - y0;
 
-        let mut block_diffs = vec![0_u16; bw * bh];
         let mut changed_count = 0_u32;
         let mut min_x = bw;
         let mut max_x = 0usize;
@@ -710,12 +659,19 @@ pub fn verify_gray_detail(
 
         for dy in 0..bh {
             let row_base = (y0 + dy) * w + x0;
-            for dx in 0..bw {
-                let la = a_view.luma[row_base + dx];
-                let lb = b_view.luma[row_base + dx];
-                let diff = (la as i16 - lb as i16).unsigned_abs();
+            let ra = &a[row_base..row_base + bw];
+            let rb = &b[row_base..row_base + bw];
+            if same_format && ra == rb {
+                continue;
+            }
+            for (dx, (pa, pb)) in ra.iter().zip(rb).enumerate() {
+                let diff = difference(pa, pb);
                 sum_block_diff += diff as u64;
                 if diff > eps {
+                    if changed_count == 0 {
+                        block_diffs.clear();
+                        block_diffs.resize(bw * bh, 0);
+                    }
                     block_diffs[dy * bw + dx] = diff;
                     changed_count += 1;
                     min_x = min_x.min(dx);
@@ -757,7 +713,7 @@ pub fn verify_gray_detail(
 
 #[allow(clippy::too_many_arguments)]
 fn score_block_detail(
-    block_diffs: &[u16],
+    block_diffs: &[u8],
     bw: usize,
     bh: usize,
     sum_block_diff: u64,
@@ -837,7 +793,7 @@ fn score_block_detail(
 }
 
 fn is_two_separated_cursor_clusters(
-    block_diffs: &[u16],
+    block_diffs: &[u8],
     bw: usize,
     bh: usize,
     radius_px: u32,

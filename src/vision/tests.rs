@@ -8,6 +8,55 @@ use crate::vision::{
     compute_phash, compute_ssim, phash_hamming, verify_high_res_detail,
 };
 
+#[test]
+fn striped_downscale_matches_full_luma_for_odd_sizes_and_crops() {
+    for (w, h) in [(1, 257), (511, 1), (191, 107), (111, 333), (641, 359)] {
+        let mut raw = make_solid_raw(w, h, 0, 0, 0, PixelFormat::Bgra8);
+        let mut seed = 91u32;
+        for byte in &mut raw.data {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (seed >> 24) as u8;
+        }
+        for format in [PixelFormat::Bgra8, PixelFormat::Rgba8] {
+            raw.format = format;
+            for roi in [
+                NormalizedRoi::full(),
+                NormalizedRoi::new_clamped(0.103, 0.17, 0.81, 0.76),
+            ] {
+                let full = GrayFrame::from_raw_roi(&raw, roi).unwrap();
+                for side in [0, 1, 7, 32, 100, 320, 640] {
+                    assert_eq!(
+                        GrayFrame::from_raw_roi_downscaled(&raw, roi, side).unwrap(),
+                        full.downscale_max_side(side),
+                        "{w}x{h}, {format:?}, {side}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn detail_comparison_respects_channel_order_and_clears_reused_blocks() {
+    let a = make_solid_raw(801, 451, 240, 50, 0, PixelFormat::Bgra8);
+    let mut b = a.clone();
+    b.format = PixelFormat::Rgba8;
+    let diff = verify_high_res_detail(&a, &b, &[], 8., 12, 0);
+    assert_eq!(diff.verified_changed_blocks, 144);
+    for px in b.data.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    assert_eq!(
+        verify_high_res_detail(&a, &b, &[], 8., 12, 0).max_block_detail_diff,
+        0.
+    );
+    b = a.clone();
+    fill_raw_rect(&mut b, 0, 0, 50, 50, [255; 3]);
+    fill_raw_rect(&mut b, 60, 5, 2, 2, [255; 3]);
+    let diff = verify_high_res_detail(&a, &b, &[0, 1, 143, 144], 8., 12, 0);
+    assert_eq!(diff.verified_changed_blocks, 1);
+}
+
 fn make_solid_raw(w: u32, h: u32, r: u8, g: u8, b: u8, format: PixelFormat) -> RawImageFrame {
     let mut data = vec![0_u8; (w * h * 4) as usize];
     for px in data.as_chunks_mut::<4>().0 {

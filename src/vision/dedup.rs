@@ -18,13 +18,16 @@ struct StoredSlide {
 
 impl StoredSlide {
     fn from_fingerprint(fp: SlideFingerprintInput) -> Self {
-        let detail_gray = fp
-            .high_res
-            .as_ref()
-            .and_then(|hr| GrayFrame::from_raw_downscaled(hr, HISTORY_DETAIL_MAX_SIDE))
-            .unwrap_or_else(|| fp.low_res.clone());
+        let detail_gray = detail_for(&fp);
         Self { fp, detail_gray }
     }
+}
+
+fn detail_for(fp: &SlideFingerprintInput) -> GrayFrame {
+    fp.high_res
+        .as_ref()
+        .and_then(|hr| GrayFrame::from_raw_downscaled(hr, HISTORY_DETAIL_MAX_SIDE))
+        .unwrap_or_else(|| fp.low_res.clone())
 }
 
 /// 3-tier slide deduplicator strictly distinguishing consecutive slides (`active_slide_id`)
@@ -123,7 +126,7 @@ impl Deduplicator {
         for id in slide_ids {
             self.slides.remove(id);
         }
-        self.order.retain(|id| !slide_ids.contains(id));
+        self.order.retain(|id| self.slides.contains_key(id));
 
         if let Some(active_id) = self.active_slide_id
             && slide_ids.contains(&active_id)
@@ -142,24 +145,11 @@ impl Deduplicator {
         is_manual: bool,
     ) -> DedupDecision {
         if !dedup_enabled || (is_manual && manual_bypass) {
-            let slide_id = self.insert_new(candidate.clone());
+            let slide_id = self.insert_new(candidate.clone(), None);
             return DedupDecision::AcceptNew { slide_id };
         }
 
         let mut cand_detail_cache: Option<GrayFrame> = None;
-        let get_cand_detail = |cache: &mut Option<GrayFrame>| -> GrayFrame {
-            if let Some(d) = cache {
-                return d.clone();
-            }
-            let built = candidate
-                .high_res
-                .as_ref()
-                .and_then(|hr| GrayFrame::from_raw_downscaled(hr, HISTORY_DETAIL_MAX_SIDE))
-                .unwrap_or_else(|| candidate.low_res.clone());
-            *cache = Some(built.clone());
-            built
-        };
-
         // Level 1 & Level 2: compare ONLY against the current active/previous slide.
         if let Some(active_id) = self.active_slide_id
             && let Some(active_entry) = self.slides.get(&active_id)
@@ -173,13 +163,7 @@ impl Deduplicator {
                 };
             }
 
-            let cand_detail = if active_entry.fp.high_res.is_none() || candidate.high_res.is_none()
-            {
-                Some(get_cand_detail(&mut cand_detail_cache))
-            } else {
-                None
-            };
-            if is_visually_equivalent(active_entry, candidate, cand_detail.as_ref(), thresholds) {
+            if is_visually_equivalent(active_entry, candidate, &mut cand_detail_cache, thresholds) {
                 return DedupDecision::SkipDuplicate {
                     matched_slide_id: active_id,
                     level: DedupLevel::SimilarKeepDetail,
@@ -202,8 +186,7 @@ impl Deduplicator {
                 matched_hist = Some((hist_id, true));
                 break;
             }
-            let cand_detail = get_cand_detail(&mut cand_detail_cache);
-            if is_visually_equivalent(hist_entry, candidate, Some(&cand_detail), thresholds) {
+            if is_visually_equivalent(hist_entry, candidate, &mut cand_detail_cache, thresholds) {
                 matched_hist = Some((hist_id, false));
                 break;
             }
@@ -223,17 +206,23 @@ impl Deduplicator {
             };
         }
 
-        let slide_id = self.insert_new(candidate.clone());
+        let slide_id = self.insert_new(candidate.clone(), cand_detail_cache);
         DedupDecision::AcceptNew { slide_id }
     }
 
-    fn insert_new(&mut self, fingerprint: SlideFingerprintInput) -> u64 {
+    fn insert_new(&mut self, fingerprint: SlideFingerprintInput, detail: Option<GrayFrame>) -> u64 {
         let slide_id = self.next_slide_id;
         self.next_slide_id += 1;
         self.clear_non_active_high_res(slide_id);
         self.order.push(slide_id);
-        self.slides
-            .insert(slide_id, StoredSlide::from_fingerprint(fingerprint));
+        let detail_gray = detail.unwrap_or_else(|| detail_for(&fingerprint));
+        self.slides.insert(
+            slide_id,
+            StoredSlide {
+                fp: fingerprint,
+                detail_gray,
+            },
+        );
         self.active_slide_id = Some(slide_id);
         slide_id
     }
@@ -242,16 +231,11 @@ impl Deduplicator {
 fn is_visually_equivalent(
     a_entry: &StoredSlide,
     b: &SlideFingerprintInput,
-    b_detail: Option<&GrayFrame>,
+    b_detail: &mut Option<GrayFrame>,
     thresholds: &VisionThresholds,
 ) -> bool {
     let a = &a_entry.fp;
     if phash_hamming(a.phash, b.phash) > thresholds.phash_hamming_threshold {
-        return false;
-    }
-
-    let ssim = compute_ssim(a.low_res.as_view(), b.low_res.as_view());
-    if ssim < thresholds.ssim_threshold {
         return false;
     }
 
@@ -262,6 +246,11 @@ fn is_visually_equivalent(
         .map(|(ma, mb)| (ma - mb).abs())
         .fold(0.0_f32, f32::max);
     if max_mean_delta > thresholds.grid_block_mad_threshold {
+        return false;
+    }
+
+    let ssim = compute_ssim(a.low_res.as_view(), b.low_res.as_view());
+    if ssim < thresholds.ssim_threshold {
         return false;
     }
 
@@ -295,9 +284,8 @@ fn is_visually_equivalent(
             )
         }
         _ => {
-            let b_view = b_detail
-                .map(GrayFrame::as_view)
-                .unwrap_or_else(|| b.low_res.as_view());
+            // Build at most one candidate digest, after all cheap rejection gates.
+            let b_view = b_detail.get_or_insert_with(|| detail_for(b)).as_view();
             verify_gray_detail(
                 a_entry.detail_gray.as_view(),
                 b_view,

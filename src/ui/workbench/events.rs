@@ -49,7 +49,7 @@ impl SharedState {
                     .clone_from(&updated_cfg.confirmed_apps);
                 self.draft_config.first_bind_confirmed = updated_cfg.first_bind_confirmed;
             }
-            self.thumb_byte_cache
+            self.thumb_textures
                 .set_max_bytes(updated_cfg.thumbnail_cache_bytes);
             if let Some(bridge) = &self.bridge {
                 self.hotkey_registered = bridge.set_hotkey(&updated_cfg.hotkey);
@@ -73,11 +73,11 @@ impl SharedState {
 
         changed |= self.sync_config();
 
-        let events: Vec<UiEvent> = self.event_rx.try_iter().collect();
-        if events.is_empty() {
-            return changed;
+        let mut events: Vec<UiEvent> = self.event_rx.try_iter().collect();
+        if let Some(status) = self.orchestrator.take_missed_status() {
+            events.push(UiEvent::StatusChanged(status));
         }
-
+        changed |= !events.is_empty();
         for ev in events {
             match ev {
                 UiEvent::RecordingChanged(mode) => {
@@ -189,10 +189,15 @@ impl SharedState {
                     self.roi_source = source;
                 }
                 UiEvent::SlideCaptured { session_id, slide } => {
-                    self.active_session_slide_count =
-                        self.active_session_slide_count.saturating_add(1);
-                    if let Some(bridge) = &self.bridge {
-                        bridge.set_slide_count(self.active_session_slide_count);
+                    // A final buffered page may commit after the Stop event.
+                    if !matches!(self.status, CaptureStatus::Idle | CaptureStatus::Error(_))
+                        && self.orchestrator.active_session_id().as_ref() == Some(&session_id)
+                    {
+                        self.active_session_slide_count =
+                            self.active_session_slide_count.saturating_add(1);
+                        if let Some(bridge) = &self.bridge {
+                            bridge.set_slide_count(self.active_session_slide_count);
+                        }
                     }
                     self.on_slide_captured(&session_id, slide);
                 }
@@ -200,16 +205,7 @@ impl SharedState {
                     session_id,
                     slide_id,
                     event,
-                } => {
-                    if self.selected_session_id.as_deref() == Some(session_id.as_str())
-                        && let Some(rec) = self
-                            .displayed_slides
-                            .iter_mut()
-                            .find(|s| s.slide_id == slide_id)
-                    {
-                        rec.reappearances.push(event);
-                    }
-                }
+                } => self.on_slide_reappeared(&session_id, slide_id, event),
                 UiEvent::SlidesDeleted {
                     session_id,
                     slide_ids,
@@ -218,7 +214,7 @@ impl SharedState {
                     self.push_toast(tr(self.lang()).gallery_deleted_toast, false);
                 }
                 UiEvent::SessionDeleted { session_id } => {
-                    self.thumb_byte_cache.invalidate_session(&session_id);
+                    self.cancel_session_load(&session_id);
                     self.thumb_textures.invalidate_session(&session_id);
                     self.push_toast(tr(self.lang()).gallery_session_deleted_toast, false);
                 }
@@ -227,7 +223,17 @@ impl SharedState {
                         self.push_toast(tr(self.lang()).gallery_empty_cleaned_toast, false);
                     }
                 }
-                UiEvent::SessionsUpdated(sessions) => {
+                UiEvent::SessionsUpdated(sessions) => self.reload_sessions(sessions),
+                UiEvent::GalleryReconciled { sessions, recent } => {
+                    // Apply the forced reload only to the requested snapshot. An
+                    // older list may still have been in flight when we requested it.
+                    self.force_reload_gallery = true;
+                    self.thumb_textures.clear();
+                    self.preview.clear();
+                    self.recent_session_dir = None;
+                    let (id, slides) = recent.unzip();
+                    self.recent_session_id = id;
+                    self.recent_slides = slides.unwrap_or_default();
                     self.reload_sessions(sessions);
                 }
                 UiEvent::ExportCompleted {
@@ -235,15 +241,14 @@ impl SharedState {
                     page_count,
                 } => {
                     let is_directory = output_path.is_dir();
-                    self.export_done_prompt = Some(ExportDonePrompt {
+                    self.export_feedback.push_back(Ok(ExportDonePrompt {
                         output_path,
                         page_count,
                         is_directory,
-                    });
-                    self.toast = None;
+                    }));
                 }
                 UiEvent::ExportFailed(err) => {
-                    self.push_toast(err, true);
+                    self.export_feedback.push_back(Err(err));
                 }
                 UiEvent::Notification {
                     title,
@@ -260,18 +265,23 @@ impl SharedState {
             }
         }
 
-        // The bounded event queue may coalesce or miss a status during a long dialog.
+        if !self.orchestrator.reconcile_gallery() {
+            self.egui_ctx
+                .request_repaint_after(Duration::from_millis(50));
+        }
+        // Even an empty drain can follow a dropped notification during a dialog.
         let actual = self.orchestrator.recording_mode();
         if self.recording_mode != actual {
             if actual != AudioMode::Off {
                 self.stop_playback();
             }
             self.set_recording(actual);
+            changed = true;
         }
-        if self.window_visible || self.quit_requested {
+        if changed && (self.window_visible || self.quit_requested) {
             self.egui_ctx.request_repaint();
         }
-        true
+        changed
     }
 }
 
@@ -322,7 +332,7 @@ pub(super) fn drain_bridge_and_orchestrator(state_rc: &Rc<RefCell<SharedState>>)
                         st.send_cmd(UiCommand::OpenSessionFolder(None));
                     }
                     TrayMenuAction::ExportPdf => {
-                        st.pending_tray_export_pdf = true;
+                        st.tray_export = TrayExport::Requested;
                         st.show_main_window(Some(WorkbenchTab::Gallery));
                     }
                     TrayMenuAction::OpenSettings => {

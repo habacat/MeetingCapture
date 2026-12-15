@@ -105,16 +105,15 @@ fn bench_slide_detector_and_high_res(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("verify_high_res_detail_1080p", |b| {
+    // 16 x 9 grid of 120 px squares: the edited area lies in cell (5, 3).
+    // Include three neighboring cells, as the detector often does at a boundary.
+    let blocks = [52, 53, 68, 69];
+    let probe = verify_high_res_detail(&hr_a, &hr_b, &blocks, 8.0, 12, 16);
+    assert_eq!(probe.verified_changed_blocks, 1);
+    c.bench_function("verify_changed_detail_1080p", |b| {
         b.iter(|| {
-            let res = verify_high_res_detail(
-                black_box(&hr_a),
-                black_box(&hr_b),
-                &[40, 41, 56, 57],
-                8.0,
-                12,
-                16,
-            );
+            let res =
+                verify_high_res_detail(black_box(&hr_a), black_box(&hr_b), &blocks, 8.0, 12, 16);
             black_box(res)
         });
     });
@@ -159,6 +158,13 @@ fn bench_deduplicator(c: &mut Criterion) {
     let _ = dedup.check_and_register(&fp1, &thresholds, true, true, false);
     let _ = dedup.check_and_register(&fp2, &thresholds, true, true, false);
 
+    assert!(matches!(
+        dedup.check_and_register(&fp2_noisy, &thresholds, true, true, false),
+        meeting_capture::vision::DedupDecision::SkipDuplicate {
+            level: meeting_capture::vision::DedupLevel::SimilarKeepDetail,
+            ..
+        }
+    ));
     // Benchmarks full Level-2 perceptual + SSIM + 1080p high-res detail verification
     // (avoiding trivial Level-1 BLAKE3 exact-hash short-circuit).
     c.bench_function("deduplicator_3tier_check", |b| {
@@ -168,6 +174,87 @@ fn bench_deduplicator(c: &mut Criterion) {
             black_box(dec)
         });
     });
+
+    // Force a complete history walk. All but the oldest slide fail the pHash
+    // gate. Alternate two exact matches so neither is the active slide.
+    let mut history = Deduplicator::new();
+    let first = SlideFingerprintInput {
+        high_res: None,
+        ..fp1.clone()
+    };
+    let second = SlideFingerprintInput {
+        blake3_hex: "second".into(),
+        phash: !first.phash,
+        ..first.clone()
+    };
+    history.register_existing(1, first.clone());
+    history.register_existing(2, second.clone());
+    for id in 3..=256 {
+        history.register_existing(
+            id,
+            SlideFingerprintInput {
+                blake3_hex: id.to_string(),
+                phash: first.phash ^ 0xaaaa_aaaa_aaaa_aaaa,
+                ..first.clone()
+            },
+        );
+    }
+    c.bench_function("deduplicator_256_history_two_returns", |b| {
+        b.iter(|| {
+            for fp in [&first, &second] {
+                let decision =
+                    history.check_and_register(black_box(fp), &thresholds, true, true, false);
+                black_box(decision);
+            }
+        });
+    });
+}
+
+fn bench_history(c: &mut Criterion) {
+    use meeting_capture::SlideRecord;
+    use meeting_capture::session::{SessionManager, SessionManifest};
+    let root = std::env::temp_dir().join(format!(
+        "mc-bench-history-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let manager = SessionManager::new(&root);
+    let mut manifest = SessionManifest {
+        slides: (1..=500)
+            .map(|id| SlideRecord {
+                index: id,
+                slide_id: id.into(),
+                filename: format!("slide_{id:04}.png"),
+                thumbnail_filename: format!("thumb_{id:04}.png"),
+                blake3_hex: "a".repeat(64),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    for n in 0..40 {
+        manifest.session_id = format!("session-{n}");
+        let dir = manager.sessions_dir().join(&manifest.session_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+    let catalog = manager.list_sessions().unwrap();
+    assert_eq!(catalog.len(), 40);
+    assert_eq!(catalog.iter().map(|s| s.slide_count).sum::<usize>(), 20_000);
+    c.bench_function("gallery_first_scan_40x500", |b| {
+        b.iter(|| black_box(SessionManager::new(&root).list_sessions().unwrap()));
+    });
+    c.bench_function("gallery_refresh_40x500", |b| {
+        b.iter(|| black_box(manager.list_sessions().unwrap()));
+    });
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn bench_export_pdf(c: &mut Criterion) {
@@ -219,6 +306,7 @@ criterion_group!(
     bench_region_detector,
     bench_slide_detector_and_high_res,
     bench_deduplicator,
+    bench_history,
     bench_export_pdf
 );
 criterion_main!(vision_benches);

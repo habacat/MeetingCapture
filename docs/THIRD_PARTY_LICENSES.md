@@ -1,6 +1,6 @@
 # MeetingCapture 第三方开源依赖与许可证说明 (`THIRD_PARTY_LICENSES.md`)
 
-本文档基于仓库根目录锁定的 `Cargo.lock` 以及 `cargo metadata --format-version 1 --locked`（含 `--filter-platform x86_64-pc-windows-msvc` 目标平台过滤）生成，完整列出了 **MeetingCapture**（`meeting-capture v0.1.0`，主项目许可证：`MIT`）所引入的全部直接依赖与传递依赖 Crate、精确锁定版本及 SPDX 许可证标识。
+本文档基于仓库根目录锁定的 `Cargo.lock` 以及 `cargo metadata --format-version 1 --locked`（含 `--filter-platform x86_64-pc-windows-msvc` 目标平台过滤）生成，完整列出了 **MeetingCapture**（`meeting-capture v0.1.1`，主项目许可证：`MIT`）所引入的全部直接依赖与传递依赖 Crate、精确锁定版本及 SPDX 许可证标识。
 
 ---
 
@@ -59,6 +59,7 @@
 | `wgpu` | `27.0.1` | 运行时 (`dependencies`) | `MIT OR Apache-2.0` | 现代界面底层 GPU 渲染后端（精准启用 Windows `dx12` + `wgsl`，`MemoryHints::MemoryUsage`） |
 | `flate2` | `1.1.11` | 运行时 (`dependencies`) | `MIT OR Apache-2.0` | 无损 PDF `FlateDecode`（Zlib）流压缩 |
 | `image` | `0.25.10` | 运行时 (`dependencies`) | `MIT OR Apache-2.0` | 无损 PNG 编解码、缩略图生成（`png`, `bmp` 特性） |
+| `png` | `0.18.1` | 运行时 (`dependencies`) | `MIT OR Apache-2.0` | 导出时逐行读取和校验 PNG |
 | `lopdf` | `0.48.0` | 运行时 (`dependencies`) | `MIT` | 本地 PDF 1.4 文档生成与自动化测试解析校验 |
 | `serde` | `1.0.230` | 运行时 (`dependencies`) | `MIT OR Apache-2.0` | 配置、会话清单与共享数据结构序列化/反序列化 |
 | `serde_json` | `1.0.157` | 运行时 (`dependencies`) | `MIT OR Apache-2.0` | `session.json` 原子读写 |
@@ -292,7 +293,7 @@
 | `pin-project-lite` | `0.2.19` | transitive | Windows MSVC | `Apache-2.0 OR MIT` |
 | `pkg-config` | `0.3.34` | transitive | Other Target | `MIT OR Apache-2.0` |
 | `plain` | `0.2.3` | transitive | Other Target | `MIT/Apache-2.0` |
-| `png` | `0.18.1` | transitive | Windows MSVC | `MIT OR Apache-2.0` |
+| `png` | `0.18.1` | direct-runtime | Windows MSVC | `MIT OR Apache-2.0` |
 | `polling` | `3.12.0` | transitive | Other Target | `Apache-2.0 OR MIT` |
 | `pollster` | `0.4.0` | transitive | Windows MSVC | `Apache-2.0/MIT` |
 | `polycool` | `0.4.0` | transitive | Windows MSVC | `MIT OR Apache-2.0` |

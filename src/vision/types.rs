@@ -158,32 +158,16 @@ impl GrayFrame {
         if !self.is_valid() || max_side == 0 {
             return self.clone();
         }
-        let longest = self.width.max(self.height);
-        if longest <= max_side {
+        let (dst_w, dst_h) = compute_downscaled_dims(self.width, self.height, max_side);
+        if (dst_w, dst_h) == (self.width, self.height) {
             return self.clone();
         }
-
-        let (dst_w, dst_h) = if self.width >= self.height {
-            let dst_w = max_side;
-            let dst_h = ((self.height as u64 * max_side as u64 + (self.width as u64 / 2))
-                / self.width as u64)
-                .clamp(1, max_side as u64) as u32;
-            (dst_w, dst_h)
-        } else {
-            let dst_h = max_side;
-            let dst_w = ((self.width as u64 * max_side as u64 + (self.height as u64 / 2))
-                / self.height as u64)
-                .clamp(1, max_side as u64) as u32;
-            (dst_w, dst_h)
-        };
-
         box_downscale_luma(&self.luma, self.width, self.height, dst_w, dst_h)
     }
 
     /// Converts a `RawImageFrame` directly to a box-downscaled `GrayFrame` (`<= max_side`).
     pub fn from_raw_downscaled(raw: &RawImageFrame, max_side: u32) -> Option<Self> {
-        let full = Self::from_raw(raw)?;
-        Some(full.downscale_max_side(max_side))
+        Self::from_raw_roi_downscaled(raw, NormalizedRoi::full(), max_side)
     }
 
     /// Converts an ROI of `RawImageFrame` directly to a box-downscaled `GrayFrame` (`<= max_side`).
@@ -192,9 +176,84 @@ impl GrayFrame {
         roi: NormalizedRoi,
         max_side: u32,
     ) -> Option<Self> {
-        let full = Self::from_raw_roi(raw, roi)?;
-        Some(full.downscale_max_side(max_side))
+        if raw.width == 0 || raw.height == 0 || !raw.is_valid() {
+            return None;
+        }
+        let rect = roi.to_pixel_rect(raw.width, raw.height);
+        let (width, height) = compute_downscaled_dims(rect.width, rect.height, max_side);
+        if (width, height) == (rect.width, rect.height) {
+            return Self::from_raw_roi(raw, roi);
+        }
+        // Each column accumulator covers one output row. Keep the wide-sum
+        // reference path for extreme aspect ratios exceeding u32 capacity.
+        if rect.height.div_ceil(height) > u32::MAX / 255 {
+            return Some(Self::from_raw_roi(raw, roi)?.downscale_max_side(max_side));
+        }
+        let luma = match raw.format {
+            PixelFormat::Bgra8 => downscale_pixels::<2, 0>(raw, rect, width, height),
+            PixelFormat::Rgba8 => downscale_pixels::<0, 2>(raw, rect, width, height),
+        };
+        Some(Self {
+            width,
+            height,
+            luma,
+        })
     }
+}
+
+/// Computes target `(dst_w, dst_h)` keeping aspect ratio so `max(dst_w, dst_h) <= max_side`.
+pub(crate) fn compute_downscaled_dims(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
+    let w = src_w.max(1);
+    let h = src_h.max(1);
+    if max_side == 0 || w.max(h) <= max_side {
+        return (w, h);
+    }
+    if w >= h {
+        let dst_w = max_side;
+        let dst_h = ((h as u64 * max_side as u64 + (w as u64 / 2)) / w as u64)
+            .clamp(1, max_side as u64) as u32;
+        (dst_w, dst_h)
+    } else {
+        let dst_h = max_side;
+        let dst_w = ((w as u64 * max_side as u64 + (h as u64 / 2)) / h as u64)
+            .clamp(1, max_side as u64) as u32;
+        (dst_w, dst_h)
+    }
+}
+
+/// Accumulate one strip of pixels at a time. Truncate luma per pixel before
+/// averaging, exactly as in convert_raw_to_luma + box_downscale_luma.
+fn downscale_pixels<const R: usize, const B: usize>(
+    raw: &RawImageFrame,
+    rect: crate::PixelRect,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let (sw, sh) = (rect.width as usize, rect.height as usize);
+    let (dw, dh) = (width as usize, height as usize);
+    let mut columns = vec![0u32; sw];
+    let mut out = Vec::with_capacity(dw * dh);
+    let ends: Vec<_> = (1..=dw).map(|x| x * sw / dw).collect();
+    let pixels = raw.data.as_chunks::<4>().0;
+    for dy in 0..dh {
+        let y0 = dy * sh / dh;
+        let y1 = (dy + 1) * sh / dh;
+        columns.fill(0);
+        for y in y0..y1 {
+            let start = (rect.y as usize + y) * raw.width as usize + rect.x as usize;
+            for (sum, px) in columns.iter_mut().zip(&pixels[start..start + sw]) {
+                *sum += (77 * px[R] as u32 + 150 * px[1] as u32 + 29 * px[B] as u32) >> 8;
+            }
+        }
+        let mut x0 = 0;
+        for &x1 in &ends {
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
+            let sum: u64 = columns[x0..x1].iter().copied().map(u64::from).sum();
+            out.push(((sum + count / 2) / count) as u8);
+            x0 = x1;
+        }
+    }
+    out
 }
 
 /// Converts BGRA8/RGBA8 pixels to 8-bit luma `(77*R + 150*G + 29*B) >> 8`.

@@ -18,7 +18,6 @@ use crate::config::types::{
 use crate::diagnostics::{
     MetricsSnapshot, MetricsTracker, ProcessResourceSampler, ProcessResourceSnapshot,
 };
-use crate::session::SessionManager;
 use crate::storage::ThumbnailCache;
 use crate::window::{AutoMatchResult, Win32WindowEnumerator, WindowEnumerator, WindowTracker};
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -52,6 +51,7 @@ pub struct AppOrchestrator {
     analysis_ctrl_tx: Option<Sender<AnalysisControlCmd>>,
     analysis_frame_tx: Option<Sender<AnalysisFrameMsg>>,
     writer_tx: Option<Sender<SaveSlideTask>>,
+    folder_reply: Option<Receiver<Result<PathBuf>>>,
     capture_thread: Option<JoinHandle<()>>,
     analysis_thread: Option<JoinHandle<()>>,
     writer_thread: Option<JoinHandle<()>>,
@@ -163,6 +163,7 @@ impl AppOrchestrator {
             analysis_ctrl_tx: Some(analysis_ctrl_tx),
             analysis_frame_tx: Some(analysis_frame_tx),
             writer_tx: Some(writer_tx),
+            folder_reply: None,
             capture_thread: Some(capture_thread),
             analysis_thread: Some(analysis_thread),
             writer_thread: Some(writer_thread),
@@ -233,8 +234,66 @@ impl AppOrchestrator {
         &self.data_dir
     }
 
+    #[cfg(test)]
+    pub(crate) fn simulate_recording_status(&self, mode: crate::AudioMode) {
+        let generation = self.shared.begin_new_generation(false);
+        self.shared.emit_event_for_generation(
+            generation,
+            &self.ui_event_tx,
+            UiEvent::RecordingChanged(mode),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_fixture(&self) -> (WorkerContext, Sender<SaveSlideTask>) {
+        (
+            WorkerContext {
+                shared: self.shared.clone(),
+                metrics: self.metrics.clone(),
+                ui_event_tx: self.ui_event_tx.clone(),
+            },
+            self.writer_tx.as_ref().unwrap().clone(),
+        )
+    }
+
     pub(crate) fn recording_mode(&self) -> crate::AudioMode {
         self.shared.recording_mode()
+    }
+
+    pub(crate) fn take_missed_status(&self) -> Option<CaptureStatus> {
+        self.shared.take_missed_status()
+    }
+
+    pub(crate) fn latest_exportable(&self) -> Option<Receiver<Result<Option<String>>>> {
+        let (send, reply) = bounded(1);
+        if let Some(analysis) = &self.analysis_ctrl_tx
+            && analysis
+                .try_send(AnalysisControlCmd::LatestExportable(send))
+                .is_ok()
+        {
+            return Some(reply);
+        }
+        self.report_busy();
+        None
+    }
+
+    /// Called after draining UI events. A single writer-ordered scan reconciles
+    /// any number of missed gallery deltas without blocking either thread.
+    /// Returns false only when the caller should retry on the next frame.
+    pub(crate) fn reconcile_gallery(&self) -> bool {
+        if self.shared.take_gallery_dirty()
+            && let Some(tx) = &self.writer_tx
+            && let Err(crossbeam_channel::TrySendError::Full(_)) =
+                tx.try_send(SaveSlideTask::ReconcileGallery)
+        {
+            self.shared.mark_gallery_dirty();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn active_session_id(&self) -> Option<String> {
+        self.shared.active_session_id()
     }
 
     pub fn current_status(&self) -> &CaptureStatus {
@@ -287,29 +346,17 @@ impl AppOrchestrator {
     }
 
     pub fn startup(&self) -> Result<()> {
-        let mgr = SessionManager::new(&self.data_dir);
-        match mgr.recover_unclean_sessions() {
-            Ok(recovered) => {
-                if !recovered.is_empty() {
-                    tracing::info!(
-                        count = recovered.len(),
-                        "Recovered unclean sessions from previous run"
-                    );
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to recover unclean sessions on startup");
-            }
-        }
-
+        // Recovery must precede any new recording or deletion. The writer FIFO
+        // provides that ordering without blocking the first workbench frame.
+        self.writer_tx
+            .as_ref()
+            .ok_or_else(|| MeetingCaptureError::Session("Writer unavailable".into()))?
+            .try_send(SaveSlideTask::RecoverAndListSessions)
+            .map_err(|err| {
+                MeetingCaptureError::Session(format!("Cannot schedule recovery: {err}"))
+            })?;
         let caps = CaptureCapabilities::probe_with_backend(self.config.gpu_backend);
         self.emit_event(UiEvent::CapabilitiesDetected(caps));
-
-        match mgr.list_sessions() {
-            Ok(sessions) => self.emit_event(UiEvent::SessionsUpdated(sessions)),
-            Err(err) => tracing::warn!(error = %err, "Failed to list sessions on startup"),
-        }
-
         Ok(())
     }
 
@@ -347,6 +394,29 @@ impl AppOrchestrator {
             }
         }
 
+        if !self.is_shutdown
+            && let Some(reply) = &self.folder_reply
+        {
+            match reply.try_recv() {
+                Ok(folder) => {
+                    self.folder_reply = None;
+                    if let Err(err) = folder.and_then(|path| open_folder_in_os(&path)) {
+                        self.emit_event(UiEvent::Notification {
+                            title: String::new(),
+                            message: err.to_string(),
+                            is_error: true,
+                        });
+                    }
+                    processed_any = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.folder_reply = None;
+                    self.report_busy();
+                    processed_any = true;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
         self.current_status = self.shared.latest_status();
         processed_any
     }
@@ -722,8 +792,17 @@ impl AppOrchestrator {
                     output: Output::Images,
                 });
             }
-            UiCommand::OpenSessionFolder(session_id_opt) => {
-                self.handle_open_session_folder(session_id_opt.as_deref());
+            UiCommand::OpenSessionFolder(session_id) => {
+                let (reply, rx) = bounded(1);
+                if let Some(tx) = &self.writer_tx
+                    && tx
+                        .try_send(SaveSlideTask::ResolveFolder { session_id, reply })
+                        .is_ok()
+                {
+                    self.folder_reply = Some(rx);
+                } else {
+                    self.report_busy();
+                }
             }
             UiCommand::UpdateConfig(new_cfg) => {
                 if let Err(err) = self.update_config(new_cfg) {
@@ -1232,30 +1311,6 @@ impl AppOrchestrator {
         }
         self.sync_ui_roi_for_mode_change(old_mode, validated.capture_mode);
         Ok(())
-    }
-
-    fn handle_open_session_folder(&self, session_id: Option<&str>) {
-        let mgr = SessionManager::new(&self.data_dir);
-        let folder = if let Some(sid) = session_id {
-            mgr.resolve_session_dir(sid)
-                .unwrap_or_else(|_| mgr.sessions_dir())
-        } else if let Ok(list) = mgr.list_sessions()
-            && let Some(latest) = list.first()
-        {
-            mgr.resolve_session_dir(&latest.session_id)
-                .unwrap_or_else(|_| mgr.sessions_dir())
-        } else {
-            mgr.sessions_dir()
-        };
-
-        let _ = std::fs::create_dir_all(&folder);
-        if let Err(err) = open_folder_in_os(&folder) {
-            self.emit_event(UiEvent::Notification {
-                title: "Open Folder Failed".to_string(),
-                message: err.to_string(),
-                is_error: true,
-            });
-        }
     }
 
     fn queue_export(&self, job: ExportJob) {

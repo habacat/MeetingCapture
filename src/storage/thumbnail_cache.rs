@@ -1,6 +1,6 @@
 use crate::config::types::{MeetingCaptureError, RawImageFrame, Result};
 use crate::storage::atomic::{
-    DEFAULT_THUMBNAIL_MAX_SIDE, decode_png_to_rgba, generate_thumbnail_png_atomic,
+    DEFAULT_THUMBNAIL_MAX_SIDE, decode_png_to_rgba, generate_thumbnail_png_atomic, make_thumbnail,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -179,7 +179,7 @@ impl ThumbnailCache {
         slide_path: &Path,
     ) -> Result<Arc<RawImageFrame>> {
         let scope = scope_from_paths(thumb_path, slide_path);
-        self.get_or_load_with_scope(&scope, slide_id, thumb_path, slide_path)
+        self.get_or_load_with_scope(&scope, slide_id, thumb_path, slide_path, true)
     }
 
     /// Explicitly session-scoped variant of `get_or_load`.
@@ -195,7 +195,19 @@ impl ThumbnailCache {
         } else {
             normalize_scope(session_id)
         };
-        self.get_or_load_with_scope(&scope, slide_id, thumb_path, slide_path)
+        self.get_or_load_with_scope(&scope, slide_id, thumb_path, slide_path, true)
+    }
+
+    /// A gallery reader may race a deletion. Never recreate directories or PNGs
+    /// from an obsolete request. Writer/recovery paths still repair disk files.
+    pub(crate) fn load_for_display(
+        &mut self,
+        slide_id: u64,
+        thumb_path: &Path,
+        slide_path: &Path,
+    ) -> Result<Arc<RawImageFrame>> {
+        let scope = scope_from_paths(thumb_path, slide_path);
+        self.get_or_load_with_scope(&scope, slide_id, thumb_path, slide_path, false)
     }
 
     fn get_or_load_with_scope(
@@ -204,6 +216,7 @@ impl ThumbnailCache {
         slide_id: u64,
         thumb_path: &Path,
         slide_path: &Path,
+        repair_disk: bool,
     ) -> Result<Arc<RawImageFrame>> {
         let key = CacheKey {
             scope: scope.to_string(),
@@ -221,20 +234,25 @@ impl ThumbnailCache {
             _ => false,
         };
 
-        let loaded = if thumb_path.exists() && !thumb_is_stale {
+        let load_original = || {
+            let original = decode_png_to_rgba(slide_path)?;
+            if repair_disk {
+                generate_thumbnail_png_atomic(&original, thumb_path, self.max_side)
+            } else {
+                make_thumbnail(&original, self.max_side)
+            }
+        };
+        let loaded = if thumb_fp.is_some() && !thumb_is_stale {
             match decode_png_to_rgba(thumb_path) {
-                Ok(frame) => frame,
-                Err(_) if slide_path.exists() => {
-                    let slide_frame = decode_png_to_rgba(slide_path)?;
-                    generate_thumbnail_png_atomic(&slide_frame, thumb_path, self.max_side)?
+                Ok(frame) if !repair_disk && frame.width.max(frame.height) > self.max_side => {
+                    make_thumbnail(&frame, self.max_side)?
                 }
+                Ok(frame) => frame,
+                Err(_) if slide_fp.is_some() => load_original()?,
                 Err(err) => return Err(err),
             }
-        } else if slide_path.exists() {
-            let slide_frame = decode_png_to_rgba(slide_path)?;
-            generate_thumbnail_png_atomic(&slide_frame, thumb_path, self.max_side)?
-        } else if thumb_path.exists() {
-            decode_png_to_rgba(thumb_path)?
+        } else if slide_fp.is_some() {
+            load_original()?
         } else {
             return Err(MeetingCaptureError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -246,10 +264,14 @@ impl ThumbnailCache {
             )));
         };
 
-        // Re-read thumb fingerprint in case thumbnail was lazily generated or updated above.
-        let final_slide_fp = file_fingerprint(slide_path);
-        let final_thumb_fp = file_fingerprint(thumb_path);
-        Ok(self.insert_arc(key, Arc::new(loaded), final_slide_fp, final_thumb_fp))
+        // Keep the source fingerprint from before decoding. A replacement during
+        // decode must miss on the next lookup, even if the old pixels were valid.
+        let final_thumb_fp = if repair_disk {
+            file_fingerprint(thumb_path)
+        } else {
+            thumb_fp
+        };
+        Ok(self.insert_arc(key, Arc::new(loaded), slide_fp, final_thumb_fp))
     }
 
     /// Inserts an unscoped thumbnail into the LRU cache, evicting oldest entries to stay within `max_bytes`.
@@ -431,4 +453,39 @@ fn scope_from_paths(thumb_path: &Path, slide_path: &Path) -> String {
     };
 
     normalize_scope(&resolved_dir.to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn readonly_fallback_neither_recreates_folders_nor_keeps_oversized_thumbnails() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-display-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let original = dir.join("slides/page.png");
+        let thumb = dir.join("thumbnails/thumb.png");
+        let frame = RawImageFrame {
+            width: 640,
+            height: 320,
+            format: crate::PixelFormat::Bgra8,
+            data: [4, 18, 237, 255].repeat(640 * 320),
+        };
+        crate::storage::encode_png_atomic(&original, &frame).unwrap();
+        let mut cache = ThumbnailCache::default();
+        let loaded = cache.load_for_display(1, &thumb, &original).unwrap();
+        assert_eq!((loaded.width, loaded.height), (320, 160));
+        assert_eq!(&loaded.data[..4], &[237, 18, 4, 255]);
+        assert!(!thumb.parent().unwrap().exists());
+        crate::storage::encode_png_atomic(&thumb, &frame).unwrap();
+        let small = cache.load_for_display(1, &thumb, &original).unwrap();
+        assert_eq!((small.width, small.height), (320, 160));
+        assert_eq!(
+            crate::storage::validate_png_file(&thumb).unwrap(),
+            (640, 320)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -1,15 +1,15 @@
 //! One decoder, one replaceable pending request. Each request owns its response
 //! channel, so changing session or reloading can never display an older result.
+use super::loader::Latest;
 use crate::config::types::Result;
 use crate::storage::decode_png_to_rgba;
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
+use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::path::PathBuf;
 
 struct Request {
     path: PathBuf,
     max_side: u32,
-    reply: Sender<Option<ColorImage>>,
 }
 
 enum State {
@@ -19,41 +19,30 @@ enum State {
 }
 
 pub(super) struct Preview {
-    tx: Sender<Request>,
-    pending: Receiver<Request>,
+    worker: Latest<Request, Option<ColorImage>>,
     current: Option<(PathBuf, State)>,
 }
 
 impl Preview {
     pub fn new(ctx: Context) -> Result<Self> {
-        let (tx, pending) = bounded::<Request>(1);
-        let rx = pending.clone();
-        std::thread::Builder::new()
-            .name("mc-preview".into())
-            .spawn(move || {
-                for req in rx {
-                    let image = match decode_png_to_rgba(&req.path) {
-                        Ok(frame) => preview_image(frame, req.max_side),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "Could not decode slide preview");
-                            None
-                        }
-                    };
-                    if req.reply.try_send(image).is_ok() {
-                        ctx.request_repaint();
-                    }
+        let worker = Latest::new(ctx, "mc-preview", |req: Request| {
+            match decode_png_to_rgba(&req.path) {
+                Ok(frame) => preview_image(frame, req.max_side),
+                Err(err) => {
+                    tracing::warn!(error = %err, "Could not decode slide preview");
+                    None
                 }
-            })?;
+            }
+        })?;
         Ok(Self {
-            tx,
-            pending,
+            worker,
             current: None,
         })
     }
 
     pub fn clear(&mut self) {
         self.current = None;
-        let _ = self.pending.try_recv();
+        self.worker.cancel();
     }
 
     pub fn loading(&self) -> bool {
@@ -69,16 +58,10 @@ impl Preview {
 
     pub fn show(&mut self, ctx: &Context, path: PathBuf) {
         if self.current.as_ref().is_none_or(|(key, _)| *key != path) {
-            let (reply, rx) = bounded(1);
-            let req = Request {
+            let rx = self.worker.submit(Request {
                 path: path.clone(),
                 max_side: ctx.input(|i| i.max_texture_side).clamp(1, 8192) as u32,
-                reply,
-            };
-            if let Err(TrySendError::Full(req)) = self.tx.try_send(req) {
-                let _ = self.pending.try_recv();
-                let _ = self.tx.try_send(req);
-            }
+            });
             self.current = Some((path, State::Loading(rx)));
         }
         if let Some((_, state)) = &mut self.current

@@ -5,7 +5,7 @@ use crate::config::types::{
     PixelFormat, RawImageFrame, Result,
 };
 use crate::storage::{
-    compute_scaled_dimensions, encode_png_bytes_with_quality, is_reserved_windows_name,
+    compute_scaled_dimensions, encode_png_atomic_with_quality, is_reserved_windows_name,
     quantize_rgb_in_place, read_bytes_with_retry, resize_frame_to_resolution,
     sanitize_filename_component, write_bytes_atomic, write_with_atomic,
 };
@@ -18,6 +18,7 @@ use lopdf::xref::XrefType;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use std::collections::HashSet;
 use std::io::Write;
+use std::io::{BufWriter, Cursor};
 use std::path::{Path, PathBuf};
 
 const POINTS_PER_INCH: f64 = 72.0;
@@ -79,12 +80,24 @@ impl Exporter {
                 "Reserved Windows filename cannot be used for PDF export: {out_name}"
             )));
         }
+        let existing = if output_path.try_exists()? {
+            Some(std::fs::canonicalize(output_path)?)
+        } else {
+            None
+        };
         for input in inputs {
             if !input.image_path.is_file() {
                 return Err(MeetingCaptureError::Export(format!(
                     "Source slide file does not exist: {}",
                     input.image_path.display()
                 )));
+            }
+            if let Some(dest) = &existing
+                && *dest == std::fs::canonicalize(&input.image_path)?
+            {
+                return Err(MeetingCaptureError::Export(
+                    "Choose a PDF destination different from the original image".into(),
+                ));
             }
         }
 
@@ -96,11 +109,8 @@ impl Exporter {
         let mut estimated_pdf_bytes: u64 = 4096;
 
         for input in inputs {
-            let (w_px, h_px, mut rgb_bytes) =
-                decode_to_device_rgb8(&input.image_path, resolution, quality)?;
-            quantize_rgb_in_place(&mut rgb_bytes, quality);
-            let compressed_rgb = zlib_compress_bytes(&rgb_bytes, quality)?;
-            drop(rgb_bytes);
+            let (w_px, h_px, compressed_rgb) =
+                encode_pdf_image(&input.image_path, resolution, quality)?;
 
             estimated_pdf_bytes = estimated_pdf_bytes
                 .saturating_add(compressed_rgb.len() as u64)
@@ -262,29 +272,6 @@ impl Exporter {
 
         let export_res = (|| -> Result<usize> {
             for (idx, input) in inputs.iter().enumerate() {
-                let raw_bytes = read_bytes_with_retry(&input.image_path)?;
-                let is_png =
-                    raw_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-                // Fast-path byte-exact copy when Original + Lossless and source is already PNG;
-                // otherwise decode, apply resolution cap & quality encoding cleanly.
-                let png_bytes = if is_png
-                    && resolution == ImageResolution::Original
-                    && quality == ImageQuality::Lossless
-                {
-                    raw_bytes
-                } else {
-                    let img = image::load_from_memory(&raw_bytes)?;
-                    let rgba = img.into_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    let frame = RawImageFrame {
-                        width: w,
-                        height: h,
-                        format: PixelFormat::Rgba8,
-                        data: rgba.into_raw(),
-                    };
-                    let scaled = resize_frame_to_resolution(&frame, resolution, quality)?;
-                    encode_png_bytes_with_quality(&scaled, quality)?
-                };
                 let base_name = build_export_image_stem(idx, input);
                 let idx_prefix = format!("{:04}_", idx + 1);
                 let mut candidate = format!("{base_name}.png");
@@ -319,7 +306,7 @@ impl Exporter {
                 used_names_lower.insert(candidate.to_ascii_lowercase());
 
                 let dest_path = output_dir.join(&candidate);
-                write_bytes_atomic(&dest_path, &png_bytes)?;
+                export_image(&input.image_path, &dest_path, resolution, quality)?;
                 written_paths.push(dest_path);
             }
 
@@ -458,14 +445,101 @@ fn build_pdf_outlines(
     Some(outlines_id)
 }
 
-fn decode_to_device_rgb8(
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+fn png_error(err: png::DecodingError) -> MeetingCaptureError {
+    MeetingCaptureError::Export(format!("Invalid PNG: {err}"))
+}
+
+fn png_reader(bytes: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.ignore_checksums(false);
+    decoder.read_info().map_err(png_error)
+}
+
+fn export_image(
+    path: &Path,
+    dest: &Path,
+    resolution: ImageResolution,
+    quality: ImageQuality,
+) -> Result<()> {
+    let bytes = read_bytes_with_retry(path)?;
+    if resolution == ImageResolution::Original
+        && quality == ImageQuality::Lossless
+        && bytes.starts_with(PNG_SIGNATURE)
+    {
+        // A signature alone also matches truncated captures. Verify the rows
+        // and the final chunks, then copy exactly the bytes we validated.
+        let mut reader = png_reader(&bytes)?;
+        while reader.next_row().map_err(png_error)?.is_some() {}
+        reader.finish().map_err(png_error)?;
+        return write_bytes_atomic(dest, &bytes);
+    }
+    let rgba = image::load_from_memory(&bytes)?.into_rgba8();
+    drop(bytes);
+    let (width, height) = rgba.dimensions();
+    let mut frame = RawImageFrame {
+        width,
+        height,
+        format: PixelFormat::Rgba8,
+        data: rgba.into_raw(),
+    };
+    if compute_scaled_dimensions(width, height, resolution) != (width, height) {
+        frame = resize_frame_to_resolution(&frame, resolution, quality)?;
+    }
+    encode_png_atomic_with_quality(dest, &frame, quality)
+}
+
+/// Common capture format: decode, composite and compress one scanline at a
+/// time. Nontrivial PNG layouts and resizing use the general image pipeline.
+fn encode_pdf_image(
     path: &Path,
     resolution: ImageResolution,
     quality: ImageQuality,
 ) -> Result<(u32, u32, Vec<u8>)> {
-    let raw_bytes = read_bytes_with_retry(path)?;
-    let mut img = image::load_from_memory(&raw_bytes)?;
-    drop(raw_bytes);
+    let bytes = read_bytes_with_retry(path)?;
+    let level = match quality {
+        ImageQuality::Lossless => Compression::default(),
+        _ => Compression::best(),
+    };
+    let mut encoder = ZlibEncoder::new(Vec::new(), level);
+    if bytes.starts_with(PNG_SIGNATURE) {
+        let mut reader = png_reader(&bytes)?;
+        let info = reader.info();
+        let (width, height, color) = (info.width, info.height, info.color_type);
+        if !info.interlaced
+            && info.animation_control.is_none()
+            && info.trns.is_none()
+            && info.bit_depth == png::BitDepth::Eight
+            && matches!(color, png::ColorType::Rgb | png::ColorType::Rgba)
+            && (width, height) == compute_scaled_dimensions(width, height, resolution)
+        {
+            let mut sink = BufWriter::with_capacity(64 * 1024, &mut encoder);
+            let mut row_rgb = Vec::new();
+            while let Some(row) = reader.next_row().map_err(png_error)? {
+                row_rgb.clear();
+                if color == png::ColorType::Rgba {
+                    crate::storage::atomic::append_rgb_over_white(
+                        &mut row_rgb,
+                        row.data(),
+                        PixelFormat::Rgba8,
+                    );
+                } else {
+                    row_rgb.extend_from_slice(row.data());
+                }
+                quantize_rgb_in_place(&mut row_rgb, quality);
+                sink.write_all(&row_rgb)?;
+            }
+            reader.finish().map_err(png_error)?;
+            sink.flush()?;
+            drop(sink);
+            return Ok((width, height, encoder.finish()?));
+        }
+    }
+    let mut img = image::load_from_memory(&bytes)?;
+    drop(bytes);
     let width = img.width();
     let height = img.height();
     if width == 0 || height == 0 {
@@ -487,53 +561,27 @@ fn decode_to_device_rgb8(
 
     let final_w = img.width();
     let final_h = img.height();
-    let rgb8 = match img.color() {
+    let mut rgb8 = match img.color() {
         ColorType::Rgb8 => img.into_rgb8().into_raw(),
         ColorType::Rgba8
         | ColorType::La8
         | ColorType::Rgba16
         | ColorType::La16
-        | ColorType::Rgba32F => composite_rgba_over_white(&img.into_rgba8().into_raw()),
+        | ColorType::Rgba32F => {
+            let mut rgb = Vec::with_capacity(final_w as usize * final_h as usize * 3);
+            crate::storage::atomic::append_rgb_over_white(
+                &mut rgb,
+                img.into_rgba8().as_raw(),
+                PixelFormat::Rgba8,
+            );
+            rgb
+        }
         _ => img.into_rgb8().into_raw(),
     };
 
-    Ok((final_w, final_h, rgb8))
-}
-
-fn composite_rgba_over_white(rgba: &[u8]) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        let a = px[3];
-        if a == 255 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
-        } else if a == 0 {
-            rgb.push(255);
-            rgb.push(255);
-            rgb.push(255);
-        } else {
-            let alpha = a as u16;
-            let inv_alpha = 255 - alpha;
-            let r = ((px[0] as u16 * alpha + 255 * inv_alpha + 127) / 255) as u8;
-            let g = ((px[1] as u16 * alpha + 255 * inv_alpha + 127) / 255) as u8;
-            let b = ((px[2] as u16 * alpha + 255 * inv_alpha + 127) / 255) as u8;
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
-        }
-    }
-    rgb
-}
-
-fn zlib_compress_bytes(data: &[u8], quality: ImageQuality) -> Result<Vec<u8>> {
-    let level = match quality {
-        ImageQuality::Lossless => Compression::default(),
-        ImageQuality::High | ImageQuality::Balanced | ImageQuality::Compact => Compression::best(),
-    };
-    let mut encoder = ZlibEncoder::new(Vec::new(), level);
-    encoder.write_all(data)?;
-    Ok(encoder.finish()?)
+    quantize_rgb_in_place(&mut rgb8, quality);
+    encoder.write_all(&rgb8)?;
+    Ok((final_w, final_h, encoder.finish()?))
 }
 
 fn compute_page_geometry(
@@ -881,6 +929,86 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_cannot_replace_its_source_image_even_through_a_path_alias() {
+        let dir = unique_temp_dir("pdf-alias");
+        let path = dir.join("page.png");
+        let (frame, _) = make_rgb_pattern_frame(20, 18, 1);
+        encode_png_atomic(&path, &frame).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let input = ExportSlideInput {
+            image_path: path.clone(),
+            title: None,
+        };
+        let alias = dir.join(".").join("page.png");
+        assert!(Exporter::export_pdf(&[input], &alias, PdfLayoutMode::OriginalAspect).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn truncated_png_with_valid_signature_rolls_back_both_export_formats() {
+        let dir = unique_temp_dir("truncated");
+        let (frame, _) = make_rgb_pattern_frame(81, 57, 2);
+        let good = dir.join("ok.png");
+        encode_png_atomic(&good, &frame).unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        let broken = dir.join("broken.png");
+        let pdf = dir.join("deck.pdf");
+        let out = dir.join("images");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(&pdf, b"previous pdf").unwrap();
+        std::fs::write(out.join("ok.png"), b"previous png").unwrap();
+        let inputs = [good, broken.clone()].map(|image_path| ExportSlideInput {
+            image_path,
+            title: None,
+        });
+        for len in [8, bytes.len() / 2, bytes.len() - 12] {
+            std::fs::write(&broken, &bytes[..len]).unwrap();
+            assert!(
+                Exporter::export_images(&inputs, &out).is_err(),
+                "accepted {len} bytes"
+            );
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+            assert_eq!(std::fs::read(out.join("ok.png")).unwrap(), b"previous png");
+            assert!(Exporter::export_pdf(&inputs, &pdf, PdfLayoutMode::OriginalAspect).is_err());
+            assert_eq!(std::fs::read(&pdf).unwrap(), b"previous pdf");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pdf_scanlines_match_rgb_alpha_and_quantization_for_all_presets() {
+        use std::io::Read;
+        let dir = unique_temp_dir("scanlines");
+        let path = dir.join("input.png");
+        let (mut frame, _) = make_rgb_pattern_frame(321, 199, 45);
+        for (i, px) in frame.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[3] = i as u8;
+        }
+        for source in [ImageQuality::Lossless, ImageQuality::High] {
+            encode_png_atomic_with_quality(&path, &frame, source).unwrap();
+            for quality in [
+                ImageQuality::Lossless,
+                ImageQuality::High,
+                ImageQuality::Balanced,
+                ImageQuality::Compact,
+            ] {
+                let (w, h, compressed) =
+                    encode_pdf_image(&path, ImageResolution::Original, quality).unwrap();
+                assert_eq!((w, h), (321, 199));
+                let mut actual = Vec::new();
+                flate2::read::ZlibDecoder::new(compressed.as_slice())
+                    .read_to_end(&mut actual)
+                    .unwrap();
+                let mut expected = crate::storage::frame_to_rgb8_bytes(&frame).unwrap();
+                quantize_rgb_in_place(&mut expected, quality);
+                assert_eq!(actual, expected);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

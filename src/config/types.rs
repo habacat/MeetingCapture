@@ -575,6 +575,11 @@ pub enum UiEvent {
         count: usize,
     },
     SessionsUpdated(Vec<SessionSummary>),
+    /// One ordered snapshot replaces any gallery deltas lost to UI backpressure.
+    GalleryReconciled {
+        sessions: Vec<SessionSummary>,
+        recent: Option<(String, Vec<SlideRecord>)>,
+    },
     ExportCompleted {
         output_path: PathBuf,
         page_count: usize,

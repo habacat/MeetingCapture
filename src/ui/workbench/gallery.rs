@@ -6,6 +6,15 @@ pub(super) enum DeleteRequest {
     Session(SessionSummary),
 }
 
+pub(super) fn conflict_hint(lang: Language) -> &'static str {
+    match lang {
+        Language::ZhCn => "发现同一场会议的多个副本。请把备份移出 sessions 目录，再点刷新。",
+        Language::EnUs => {
+            "Multiple copies of a meeting found. Move backups out of the sessions folder, then refresh."
+        }
+    }
+}
+
 impl MeetingCaptureWorkbenchApp {
     pub(super) fn render_gallery(
         &self,
@@ -20,7 +29,7 @@ impl MeetingCaptureWorkbenchApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if st.sessions.is_empty() {
                     refresh_button(ui, st, pal, s);
-                } else {
+                } else if st.library.loading_selection().is_none() {
                     export_controls(ui, st, pal, s, actions);
                 }
             });
@@ -32,7 +41,7 @@ impl MeetingCaptureWorkbenchApp {
         }
         ui.horizontal_wrapped(|ui| {
             refresh_button(ui, st, pal, s);
-            if !st.displayed_slides.is_empty() {
+            if st.library.loading_selection().is_none() && !st.displayed_slides.is_empty() {
                 slide_controls(ui, st, pal, s, actions);
             }
         });
@@ -58,10 +67,21 @@ impl MeetingCaptureWorkbenchApp {
                 Layout::top_down(Align::LEFT),
                 |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8., 10.);
+                    if st.library.loading_selection().is_some() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((height * 0.4).max(0.));
+                            ui.spinner();
+                        });
+                        return;
+                    }
                     let show_audio = st.player.is_some() && !st.lightbox.open;
                     if st.displayed_slides.is_empty() {
                         if show_audio {
                             audio_controls::recording_only(ui, st, pal);
+                        } else if st.selected_session_id.is_none()
+                            && !st.library.conflicts.is_empty()
+                        {
+                            ui.label(regular(conflict_hint(st.lang()), 14., pal.secondary));
                         } else {
                             empty_gallery(ui, st, pal, s.gallery_no_slides);
                         }
@@ -163,8 +183,7 @@ impl MeetingCaptureWorkbenchApp {
 
 fn refresh_button(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette, s: &UiStrings) {
     if ghost_button(ui, pal, s.gallery_btn_refresh).clicked() {
-        st.thumb_textures = BoundedThumbTextures::new();
-        st.thumb_byte_cache.clear();
+        st.thumb_textures.clear();
         st.preview.clear();
         st.force_reload_gallery = true;
         st.send_cmd(UiCommand::RequestGalleryRefresh(None));
@@ -229,6 +248,13 @@ fn export_controls(
     }
     if merge && ghost_button(ui, pal, s.gallery_btn_merge_pdf).clicked() {
         let mut sessions: Vec<_> = st.sessions.iter().filter(|x| x.slide_count > 0).collect();
+        if sessions
+            .iter()
+            .any(|s| st.library.conflicts.contains(&s.session_id))
+        {
+            st.push_toast(conflict_hint(st.lang()), true);
+            return;
+        }
         sessions.sort_by_key(|x| (&x.start_time_utc, &x.session_id));
         actions.export_pdf = Some(DeferredPdfExport {
             session_ids: sessions.iter().map(|x| x.session_id.clone()).collect(),
@@ -279,12 +305,7 @@ fn slide_controls(
             st.selected_slide_ids = st.displayed_slides.iter().map(|x| x.slide_id).collect();
         }
     }
-    if let (Some(dir), Some(slide)) = (
-        &st.selected_session_dir,
-        st.displayed_slides
-            .iter()
-            .find(|x| Some(x.slide_id) == st.preview_slide_id),
-    ) {
+    if let (Some(dir), Some(slide)) = (&st.selected_session_dir, st.preview_slide()) {
         if ghost_button(ui, pal, s.gallery_btn_copy).clicked() {
             actions.copy_path = Some(dir.join("slides").join(&slide.filename));
         }
@@ -346,13 +367,18 @@ fn session_list(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette, s: &UiSt
         .auto_shrink([false, false])
         .show_rows(ui, 64., st.sessions.len(), |ui, range| {
             for session in &st.sessions[range] {
-                let selected = st.selected_session_id.as_ref() == Some(&session.session_id);
+                let conflict = st.library.conflicts.contains(&session.session_id);
+                let selected = st
+                    .library
+                    .loading_selection()
+                    .or(st.selected_session_id.as_deref())
+                    == Some(&session.session_id);
                 let (r, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.), Sense::hover());
-                let can_delete = session.status != SessionLifecycleStatus::Active;
+                let can_delete = !conflict && session.status != SessionLifecycleStatus::Active;
                 let del =
                     Rect::from_min_max(r.right_bottom() - Vec2::new(58., 30.), r.right_bottom());
-                let id = ui.id().with(&session.session_id);
+                let id = ui.id().with(&session.dir_name);
                 let click = ui.interact(r, id, Sense::click());
                 let delete =
                     can_delete.then(|| ui.interact(del, id.with("delete"), Sense::click()));
@@ -422,7 +448,12 @@ fn session_list(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette, s: &UiSt
                     egui::FontId::proportional(11.5),
                     pal.secondary,
                 );
-                let action = if can_delete {
+                let action = if conflict {
+                    match lang {
+                        Language::ZhCn => "重复副本",
+                        Language::EnUs => "Duplicate",
+                    }
+                } else if can_delete {
                     s.gallery_btn_delete_session
                 } else {
                     session_status_label(lang, session.status)
@@ -432,7 +463,9 @@ fn session_list(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette, s: &UiSt
                     egui::Align2::RIGHT_CENTER,
                     action,
                     egui::FontId::proportional(11.5),
-                    if !can_delete {
+                    if conflict {
+                        pal.amber
+                    } else if !can_delete {
                         pal.live
                     } else if over_delete {
                         pal.danger
@@ -464,12 +497,16 @@ fn session_list(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette, s: &UiSt
                 if click.clicked() && !over_delete && !selected {
                     pick = Some(session.session_id.clone());
                 }
-                click.on_hover_text(format!(
-                    "{}\n{}  {}",
-                    session.meeting_name,
-                    ts,
-                    session_status_label(lang, session.status)
-                ));
+                click.on_hover_text(if conflict {
+                    format!("{}\n{}", session.dir_name, conflict_hint(lang))
+                } else {
+                    format!(
+                        "{}\n{}  {}",
+                        session.meeting_name,
+                        ts,
+                        session_status_label(lang, session.status)
+                    )
+                });
             }
         });
     if let Some(id) = pick {
@@ -483,11 +520,7 @@ fn preview_pane(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette, height: 
     let p = ui.painter();
     p.rect_filled(area, 8, pal.mat);
     let lang = st.lang();
-    let Some(slide) = st
-        .displayed_slides
-        .iter()
-        .find(|x| Some(x.slide_id) == st.preview_slide_id)
-    else {
+    let Some(slide) = st.preview_slide() else {
         return;
     };
     let id = slide.slide_id;
@@ -574,10 +607,7 @@ fn slide_grid(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette) {
         .id_salt(("slide_grid", session))
         .auto_shrink([false, false]);
     if std::mem::take(&mut st.scroll_to_cue)
-        && let Some(idx) = st
-            .displayed_slides
-            .iter()
-            .position(|s| Some(s.slide_id) == st.preview_slide_id)
+        && let Some(idx) = st.preview_index()
     {
         grid = grid.vertical_scroll_offset((idx / cols) as f32 * (row_h + gap));
     }
@@ -625,14 +655,10 @@ fn slide_grid(ui: &mut egui::Ui, st: &mut SharedState, pal: &Palette) {
                             egui::StrokeKind::Inside,
                         );
                         p.rect_filled(image, 3, pal.mat);
-                        if let Some(tex) = st.thumb_textures.get_or_load_for_session(
-                            ui.ctx(),
-                            session,
-                            slide.slide_id,
-                            &dir.join("thumbnails").join(&slide.thumbnail_filename),
-                            &dir.join("slides").join(&slide.filename),
-                            &mut st.thumb_byte_cache,
-                        ) {
+                        if let Some(tex) =
+                            st.thumb_textures
+                                .get_or_request(ui.ctx(), session, dir, slide)
+                        {
                             let size = fit_size_in_box(tex.size_vec2(), image.size());
                             egui::Image::new((tex.id(), size))
                                 .corner_radius(3)

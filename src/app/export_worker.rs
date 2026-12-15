@@ -6,11 +6,12 @@ use crate::config::types::{
     PdfLayoutMode, Result, UiEvent,
 };
 use crate::export::Exporter;
-use crate::session::SessionManager;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crate::session::{SessionDirectories, SessionManager};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 pub(super) enum Output {
     Pdf(PdfLayoutMode),
@@ -51,7 +52,7 @@ impl ExportQueue {
                         },
                         Err(err) => UiEvent::ExportFailed(err.to_string()),
                     };
-                    ctx.shared.emit_ui_event(&ctx.ui_event_tx, event);
+                    deliver_result(&ctx, event);
                 }
             })?;
         Ok(Self { tx, thread })
@@ -67,6 +68,11 @@ impl ExportQueue {
             Language::ZhCn => "正在保存或导出课件，请稍后重试。",
             Language::EnUs => "Slides are being saved or exported. Try again shortly.",
         };
+        // This queue has one producer. Reject overflow before adding useless
+        // checkpoint traffic to the analysis and writer command queues.
+        if self.tx.is_full() {
+            return Err(busy);
+        }
         let (ack, checkpoint) = bounded(1);
         analysis
             .try_send(AnalysisControlCmd::ExportCheckpoint(ack))
@@ -85,6 +91,67 @@ impl ExportQueue {
         drop(self.tx);
         self.thread
     }
+}
+
+/// Only the export worker may wait for a result slot. The writer and analysis
+/// never depend on it. A closing workbench no longer needs a completion dialog.
+fn deliver_result(ctx: &WorkerContext, mut event: UiEvent) {
+    loop {
+        match ctx
+            .ui_event_tx
+            .send_timeout(event, Duration::from_millis(50))
+        {
+            Ok(()) => {
+                ctx.shared.notify_ui();
+                return;
+            }
+            Err(SendTimeoutError::Timeout(retry)) if !ctx.shared.is_shutdown_requested() => {
+                ctx.shared.notify_ui();
+                event = retry;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+#[test]
+fn export_result_survives_a_full_queue_and_shutdown_cancels_delivery() {
+    use crate::app::{SharedRuntimeState, UiWake};
+    use crate::diagnostics::MetricsTracker;
+    use std::sync::Arc;
+    let (tx, events) = bounded(1);
+    let ctx = WorkerContext {
+        shared: Arc::new(SharedRuntimeState::new()),
+        metrics: Arc::new(MetricsTracker::new()),
+        ui_event_tx: tx,
+    };
+    ctx.ui_event_tx.send(UiEvent::SessionStarted).unwrap();
+    let result = UiEvent::ExportFailed("full disk".into());
+    let timeout = Duration::from_secs(3);
+    #[derive(Debug)]
+    struct Wake(Sender<()>);
+    impl UiWake for Wake {
+        fn notify(&self) {
+            let _ = self.0.try_send(());
+        }
+    }
+    let (wake, woken) = bounded(1);
+    ctx.shared.set_notifier(Wake(wake));
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| deliver_result(&ctx, result.clone()));
+        woken.recv_timeout(timeout).unwrap();
+        assert_eq!(
+            events.recv_timeout(timeout).unwrap(),
+            UiEvent::SessionStarted
+        );
+        assert_eq!(events.recv_timeout(timeout).unwrap(), result);
+        pending.join().unwrap();
+        ctx.ui_event_tx.send(UiEvent::SessionStarted).unwrap();
+        ctx.shared.request_shutdown();
+        deliver_result(&ctx, result.clone());
+        assert_eq!(events.try_recv().unwrap(), UiEvent::SessionStarted);
+        assert!(events.is_empty());
+    });
 }
 
 impl PendingJob {
@@ -117,23 +184,26 @@ impl ExportJob {
         mgr: &SessionManager,
         active: Option<String>,
     ) -> Result<Vec<ExportSlideInput>> {
-        let latest = if self.sessions.is_empty() || self.sessions.iter().any(|id| id == "active") {
-            match active {
-                Some(id) => Some(id),
-                None => mgr
-                    .list_sessions()?
-                    .into_iter()
+        // Resolve all folder names in a single pass, even if every directory
+        // has been renamed. Each selected manifest is rechecked on open.
+        let list = mgr.list_sessions()?;
+        let latest = active
+            .filter(|id| {
+                list.iter()
+                    .any(|s| s.session_id == *id && s.slide_count > 0)
+            })
+            .or_else(|| {
+                list.iter()
                     .find(|s| s.slide_count > 0)
-                    .map(|s| s.session_id),
-            }
-        } else {
-            None
-        };
+                    .map(|s| s.session_id.clone())
+            });
+        let directories = SessionDirectories::from_list(&list);
         let selected = self
             .selection
             .as_ref()
             .map(|ids| ids.iter().copied().collect::<HashSet<_>>());
         let mut inputs = Vec::new();
+        let mut included = HashSet::new();
         let mut append = |id: &str| -> Result<()> {
             let id = if id == "active" {
                 latest.as_deref().ok_or_else(|| {
@@ -142,7 +212,10 @@ impl ExportJob {
             } else {
                 id
             };
-            let (dir, manifest) = mgr.load_session_with_dir(id)?;
+            if !included.insert(id.to_string()) {
+                return Ok(());
+            }
+            let (dir, manifest) = mgr.load_listed_session(id, directories.unique(id)?)?;
             let slides = dir.join("slides");
             // Keep capture order, including when a selection came from a HashSet.
             for slide in manifest.slides {
@@ -167,4 +240,87 @@ impl ExportJob {
         }
         Ok(inputs)
     }
+}
+
+#[test]
+fn merged_exports_resolve_renamed_directories_once_and_refuse_ambiguous_copies() {
+    use crate::{AppKind, NormalizedRoi, PixelFormat, RawImageFrame, SlideRecord};
+    let root = std::env::temp_dir().join(format!(
+        "mc-merged-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    ));
+    let mut mgr = SessionManager::new(&root);
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let session = mgr
+            .create_session(
+                format!("meeting{i}"),
+                AppKind::Unknown,
+                NormalizedRoi::full(),
+            )
+            .unwrap();
+        if i < 3 {
+            mgr.append_slide(
+                SlideRecord {
+                    slide_id: 1,
+                    ..Default::default()
+                },
+                &RawImageFrame {
+                    width: 2,
+                    height: 2,
+                    format: PixelFormat::Rgba8,
+                    data: vec![255; 16],
+                },
+            )
+            .unwrap();
+        }
+        mgr.complete_active_session().unwrap();
+        std::fs::rename(
+            &session.session_dir,
+            mgr.sessions_dir().join(format!("moved{i}")),
+        )
+        .unwrap();
+        ids.push(session.manifest.session_id);
+    }
+    let mut job = ExportJob {
+        sessions: vec![
+            ids[1].clone(),
+            ids[0].clone(),
+            ids[1].clone(),
+            ids[2].clone(),
+        ],
+        selection: None,
+        dest: root.join("unused.pdf"),
+        output: Output::Pdf(PdfLayoutMode::OriginalAspect),
+    };
+    let inputs = job.inputs(&mgr, None).unwrap();
+    assert_eq!(inputs.len(), 3);
+    for (slide, i) in inputs.iter().zip([1, 0, 2]) {
+        assert!(
+            slide
+                .image_path
+                .ends_with(format!("moved{i}/slides/slide_0001.png"))
+        );
+    }
+    job.sessions.clear();
+    assert_eq!(job.inputs(&mgr, Some(ids[3].clone())).unwrap().len(), 1);
+    let backup = mgr.sessions_dir().join(&ids[0]);
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::copy(
+        mgr.sessions_dir().join("moved0/session.json"),
+        backup.join("session.json"),
+    )
+    .unwrap();
+    job.sessions = vec![ids[0].clone()];
+    assert!(job.inputs(&mgr, None).is_err());
+    assert!(mgr.delete_session(&ids[0]).is_err());
+    assert!(mgr.delete_slides(&ids[0], &[1]).is_err());
+    assert!(backup.join("session.json").exists());
+    assert!(
+        mgr.sessions_dir()
+            .join("moved0/slides/slide_0001.png")
+            .exists()
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
